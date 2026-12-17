@@ -8,6 +8,7 @@
 import re
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from . import osdeps
@@ -151,19 +152,28 @@ def _concat(parts: list[Path], dst: Path) -> None:
         listing.unlink(missing_ok=True)
 
 
-def extract_audio(src: Path, dst: Path) -> None:
+def extract_audio(src: Path, dst: Path, cancelled: Callable[[], bool] | None = None,
+                  on_cancel: Callable[[], BaseException] | None = None) -> None:
     """Достаёт звук из любого аудио/видеофайла в компактный Ogg/Opus."""
+    tmp = dst.with_suffix(".part.ogg")
     cmd = [
         osdeps.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-i", str(src), "-vn", "-ac", "1", "-ar", "48000",
-        "-c:a", "libopus", "-b:a", "32k", "-application", "voip", str(dst),
+        "-c:a", "libopus", "-b:a", "32k", "-application", "voip", str(tmp),
     ]
-    r = osdeps.run(cmd, capture_output=True, text=True)
+    try:
+        r = osdeps.run_cancellable(cmd, cancelled=cancelled, on_cancel=on_cancel, capture_output=True, text=True)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     if r.returncode != 0:
+        tmp.unlink(missing_ok=True)
         raise AudioError(f"ffmpeg не смог прочитать файл:\n{r.stderr.strip()}")
+    tmp.replace(dst)
 
 
-def make_playback(tracks: dict[str, Path], dst: Path) -> None:
+def make_playback(tracks: dict[str, Path], dst: Path, cancelled: Callable[[], bool] | None = None,
+                  on_cancel: Callable[[], BaseException] | None = None) -> None:
     """Сводит микрофон и собеседников в один файл для прослушивания."""
     inputs = [str(p) for p in tracks.values()]
     tmp = dst.with_suffix(".part.ogg")
@@ -172,7 +182,11 @@ def make_playback(tracks: dict[str, Path], dst: Path) -> None:
         cmd += ["-i", p]
     cmd += ["-filter_complex", f"amix=inputs={len(inputs)}:duration=longest:normalize=0",
             "-ac", "1", "-c:a", "libopus", "-b:a", "40k", "-application", "voip", str(tmp)]
-    r = osdeps.run(cmd, capture_output=True, text=True)
+    try:
+        r = osdeps.run_cancellable(cmd, cancelled=cancelled, on_cancel=on_cancel, capture_output=True, text=True)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     if r.returncode != 0:
         tmp.unlink(missing_ok=True)
         raise AudioError(f"Не удалось подготовить запись для прослушивания:\n{r.stderr.strip()}")

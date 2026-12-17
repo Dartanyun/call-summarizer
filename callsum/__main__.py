@@ -13,10 +13,11 @@ from . import __version__, config, osdeps, theme
 
 # своя «почта» у каждой папки настроек: тестовая копия не достучится до основной
 SERVER_NAME = f"{config.APP_ID}-{osdeps.user_id()}-{hashlib.md5(str(config.CONFIG_DIR).encode()).hexdigest()[:8]}"
-USAGE = """call-summarizer [--hidden] [--toggle] [--bookmark] [--version] [--self-check [--full] [--report ФАЙЛ]]
+USAGE = """call-summarizer [--hidden] [--toggle] [--bookmark] [--mcp] [--version] [--self-check [--full] [--report ФАЙЛ]]
   --hidden      запуститься свёрнутым в системный трей
   --toggle      начать или остановить запись (для горячей клавиши)
   --bookmark    отметить важный момент в идущей записи (для горячей клавиши)
+  --mcp         запустить локальный MCP-сервер поверх базы созвонов (stdio)
   --version     показать версию
   --self-check  проверить, что всё нужное для работы на месте (--full — с пробным распознаванием)"""
 
@@ -78,6 +79,10 @@ def _single_instance(command: str) -> QLockFile | None:
 
 def main():
     args = sys.argv[1:]
+    if "--mcp" in args:
+        from .mcp_server import serve
+
+        return serve()
     no_console = _quiet_stdio()
     osdeps.clean_child_env()
     osdeps.fix_ssl_certs()

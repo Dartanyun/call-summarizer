@@ -70,12 +70,13 @@ def model_label(cfg: dict) -> str:
 
 # ---------------- общий вход ----------------
 
-def complete_json(cfg: dict, system: str, blocks: list[Block], schema: dict, max_tokens: int = 16000) -> dict | None:
+def complete_json(cfg: dict, system: str, blocks: list[Block], schema: dict, max_tokens: int = 16000,
+                  cancelled: Callable[[], bool] = lambda: False, effort: str | None = None) -> dict | None:
     """Ответ строго по JSON-схеме. None — модель отказалась или ответ не разобрался."""
     if backend(cfg) == "ollama":
-        text = _ollama_chat(cfg, system, [{"role": "user", "content": blocks}], schema=schema)
+        text = _ollama_chat(cfg, system, [{"role": "user", "content": blocks}], schema=schema, cancelled=cancelled)
     else:
-        text = _claude_json(cfg, system, blocks, schema, max_tokens)
+        text = _claude_json(cfg, system, blocks, schema, max_tokens, cancelled=cancelled, effort=effort)
     if text is None:
         return None
     try:
@@ -92,12 +93,10 @@ def stream(cfg: dict, system: str, messages: list[Message], on_text: Callable[[s
         parts: list[str] = []
 
         def collect(chunk: str):
-            if cancelled():
-                raise LLMError("Отменено.")
             parts.append(chunk)
             on_text(chunk)
 
-        _ollama_chat(cfg, system, messages, on_text=collect)
+        _ollama_chat(cfg, system, messages, on_text=collect, cancelled=cancelled)
         return "".join(parts).strip(), False
     return _claude_stream(cfg, system, messages, on_text, cancelled, max_tokens)
 
@@ -152,25 +151,35 @@ def _claude_content(content) -> list[dict] | str:
     return out
 
 
-def _claude_json(cfg: dict, system: str, blocks: list[Block], schema: dict, max_tokens: int) -> str | None:
+def _claude_json(cfg: dict, system: str, blocks: list[Block], schema: dict, max_tokens: int,
+                 cancelled: Callable[[], bool] = lambda: False, effort: str | None = None) -> str | None:
+    if cancelled():
+        raise LLMError("Отменено.")
     client = _claude_client(cfg)
     model = cfg["claude_model"]
     with _claude_errors(model):
-        response = client.beta.messages.create(
+        with client.beta.messages.stream(
             model=model,
             max_tokens=max_tokens,
             **_FALLBACK,
             thinking={"type": "adaptive"},
-            output_config={"effort": cfg["effort"], "format": {"type": "json_schema", "schema": schema}},
+            output_config={"effort": effort or cfg["effort"], "format": {"type": "json_schema", "schema": schema}},
             system=system,
             messages=[{"role": "user", "content": _claude_content(blocks)}],
-        )
+        ) as s:
+            for _event in s:
+                if cancelled():
+                    s.close()
+                    raise LLMError("Отменено.")
+            response = s.get_final_message()
     if response.stop_reason in ("refusal", "max_tokens"):
         return None
     return next((b.text for b in response.content if b.type == "text"), None)
 
 
 def _claude_stream(cfg: dict, system: str, messages: list[Message], on_text, cancelled, max_tokens: int):
+    if cancelled():
+        raise LLMError("Отменено.")
     client = _claude_client(cfg)
     model = cfg["claude_model"]
     parts: list[str] = []
@@ -184,11 +193,16 @@ def _claude_stream(cfg: dict, system: str, messages: list[Message], on_text, can
             system=system,
             messages=[{"role": m["role"], "content": _claude_content(m["content"])} for m in messages],
         ) as s:
-            for text in s.text_stream:
+            # Идём по всем событиям потока (включая thinking_delta), а не только text_stream,
+            # чтобы отмена срабатывала сразу, пока модель ещё «думает».
+            for event in s:
                 if cancelled():
+                    s.close()
                     raise LLMError("Отменено.")
-                parts.append(text)
-                on_text(text)
+                if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                    text = event.delta.text
+                    parts.append(text)
+                    on_text(text)
             final = s.get_final_message()
     if final.stop_reason == "refusal":
         raise LLMError("Модель отказалась обрабатывать этот текст.")
@@ -216,7 +230,10 @@ def _flatten(content) -> str:
 
 
 def _ollama_chat(cfg: dict, system: str, messages: list[Message], schema: dict | None = None,
-                 on_text: Callable[[str], None] | None = None) -> str:
+                 on_text: Callable[[str], None] | None = None,
+                 cancelled: Callable[[], bool] = lambda: False) -> str:
+    if cancelled():
+        raise LLMError("Отменено.")
     model = cfg.get("ollama_model") or ""
     if not model:
         raise LLMError("Не выбрана локальная модель. Укажите её в «Настройках» → «Саммари».")
@@ -226,17 +243,18 @@ def _ollama_chat(cfg: dict, system: str, messages: list[Message], schema: dict |
     # По умолчанию Ollama помнит всего несколько тысяч токенов и молча отрезает начало
     # транскрипта — задаём окно по длине текста (≈3 символа на токен) с запасом на ответ.
     num_ctx = min(131072, max(8192, (chars // 3 + 6000 + 4095) // 4096 * 4096))
-    body = {"model": model, "messages": chat, "stream": on_text is not None,
+    body = {"model": model, "messages": chat, "stream": True,
             "options": {"num_ctx": num_ctx, "temperature": 0.3}}
     if schema is not None:
         body["format"] = schema
     req = urllib.request.Request(f"{ollama_url(cfg)}/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
+        parts: list[str] = []
         with urllib.request.urlopen(req, timeout=600) as r:
-            if on_text is None:
-                return json.load(r).get("message", {}).get("content", "")
             for line in r:
+                if cancelled():
+                    raise LLMError("Отменено.")
                 if not line.strip():
                     continue
                 part = json.loads(line)
@@ -244,10 +262,13 @@ def _ollama_chat(cfg: dict, system: str, messages: list[Message], schema: dict |
                     raise LLMError(f"Ollama: {part['error']}")
                 chunk = part.get("message", {}).get("content", "")
                 if chunk:
-                    on_text(chunk)
+                    if on_text is not None:
+                        on_text(chunk)
+                    else:
+                        parts.append(chunk)
                 if part.get("done"):
                     break
-            return ""
+            return "" if on_text is not None else "".join(parts)
     except urllib.error.HTTPError as e:
         detail = ""
         try:

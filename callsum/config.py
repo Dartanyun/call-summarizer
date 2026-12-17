@@ -65,6 +65,20 @@ WHISPER_DEVICES = [
     ("cuda", "Видеокарта NVIDIA (CUDA)"),
 ]
 
+STT_BACKENDS = [
+    ("local", "Локально (Whisper на этом компьютере)"),
+    ("groq", "Облако · Groq (whisper-large-v3-turbo — за секунды)"),
+    ("openai", "Облако · OpenAI / совместимый API"),
+]
+
+AUTO_RECORD_MIN = [
+    (0, "Не пропускать"),
+    (10, "Короче 10 секунд"),
+    (15, "Короче 15 секунд"),
+    (30, "Короче 30 секунд"),
+    (60, "Короче 1 минуты"),
+]
+
 DIGEST_SCHEDULES = [
     ("off", "Не собирать сами"),
     ("fri17", "По пятницам в 17:00"),
@@ -161,6 +175,11 @@ DEFAULTS = {
     "effort": "medium",
     "whisper_model": "large-v3-turbo",
     "language": "ru",
+    "stt_backend": "local",    # local | groq | openai
+    "stt_api_key": "",
+    "stt_url": "",             # для openai-совместимого STT API
+    "stt_model": "",           # переопределить модель облачного STT
+    "live_transcribe": False,  # распознавать кусками в фоне прямо во время записи
     "mic_source": "",       # "" — микрофон по умолчанию
     "system_source": "",    # "" — монитор устройства вывода по умолчанию
     "record_mic": True,
@@ -176,6 +195,7 @@ DEFAULTS = {
     "tray_on_close": True,  # закрытие окна сворачивает в трей
     "autostart": False,     # запуск вместе с системой (свёрнутым)
     "auto_record": "off",   # off | ask | auto — автозапись звонков
+    "auto_record_min_seconds": 15,  # не сохранять случайные короткие автозаписи
     "call_apps": "",        # "" — список по умолчанию (callwatch.DEFAULT_APPS)
     "notifications": "all",  # all | summary | none
     # хранение
@@ -186,6 +206,7 @@ DEFAULTS = {
     "ollama_model": "",
     "summary_template": "auto",  # auto | general | standup | … | custom (см. templates.py)
     "summary_prompt": DEFAULT_PROMPT,  # текст своего шаблона
+    "summary_context_prev": True,  # подтягивать открытые задачи/вопросы из прошлого созвона
     "digest_schedule": "fri17",  # итоги недели: off | fri17 | mon10
     # интеграции
     "calendar_urls": "",       # ссылки на календари в формате iCal (.ics), по одной на строку

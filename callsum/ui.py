@@ -4,10 +4,12 @@ import bisect
 import os
 import shutil
 import sys
+import threading
+import traceback
 from datetime import date, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QFile, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QFile, QObject, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
@@ -17,8 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import (
-    audio, callwatch, config, digest, export, llm, osdeps, render, sections, speakers, stats, storage, templates, theme,
-    voices,
+    audio, callwatch, config, digest, export, live, llm, osdeps, render, sections, speakers, stats, storage,
+    templates, theme, voices,
 )
 from .ask_view import AskPage, DigestPage
 from .pipeline import Pipeline
@@ -79,6 +81,32 @@ def tabular(font: QFont) -> QFont:
     return font
 
 
+class _CatchUpJob(QObject):
+    """Фоновый запрос «Что я пропустил?» во время записи."""
+    status = Signal(str)
+    chunk = Signal(str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, work):
+        super().__init__()
+        self._work = work
+        self.stopped = False
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            text = self._work(self.status.emit, self.chunk.emit, lambda: self.stopped)
+            if not self.stopped:
+                self.done.emit(text)
+        except Exception as e:  # noqa: BLE001 — показываем ошибку прямо в карточке
+            if not self.stopped:
+                traceback.print_exc()
+                self.failed.emit(str(e) or e.__class__.__name__)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, app_icon: QIcon):
         super().__init__()
@@ -88,6 +116,9 @@ class MainWindow(QMainWindow):
         self.calls: dict[str, storage.Call] = {}
         self.recorder: audio.Recorder | None = None
         self.recording_call: storage.Call | None = None
+        self.live_transcriber: live.LiveTranscriber | None = None
+        self._catchup_job: _CatchUpJob | None = None
+        self._catchup_text = ""
         self.live_summary: dict[str, str] = {}
         self.status_text: dict[str, tuple[str, float]] = {}
         self._rendered: dict[str, tuple] = {}
@@ -576,7 +607,14 @@ class MainWindow(QMainWindow):
         self.btn_mark.setToolTip("Ctrl+B — важный момент попадёт в саммари и на шкалу плеера")
         set_icon(self.btn_mark, "flag")
         self.btn_mark.clicked.connect(self.add_bookmark)
+        self.btn_catchup = QPushButton("Что я пропустил?")
+        self.btn_catchup.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_catchup.setMinimumHeight(44)
+        self.btn_catchup.setToolTip("Ctrl+M — краткая сводка последних 3 минут созвона")
+        set_icon(self.btn_catchup, "sparkles")
+        self.btn_catchup.clicked.connect(self.run_catch_up)
         buttons.addStretch()
+        buttons.addWidget(self.btn_catchup)
         buttons.addWidget(self.btn_mark)
         buttons.addWidget(self.btn_pause)
         buttons.addWidget(stop)
@@ -586,6 +624,37 @@ class MainWindow(QMainWindow):
         self.marks_label.setObjectName("Faint")
         col.addSpacing(4)
         col.addWidget(self.marks_label, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.live_label = QLabel()
+        self.live_label.setObjectName("Faint")
+        col.addWidget(self.live_label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.catchup_card = QFrame()
+        self.catchup_card.setObjectName("Card")
+        self.catchup_card.setMaximumWidth(640)
+        self.catchup_card.setMinimumWidth(460)
+        cc = QVBoxLayout(self.catchup_card)
+        cc.setContentsMargins(16, 12, 14, 12)
+        cc.setSpacing(6)
+        chead = QHBoxLayout()
+        self.catchup_title = QLabel("Что обсуждали последние минуты")
+        self.catchup_title.setStyleSheet("font-weight: 600;")
+        chead.addWidget(self.catchup_title, 1)
+        btn_close_cu = QPushButton("Скрыть")
+        btn_close_cu.setObjectName("Link")
+        btn_close_cu.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close_cu.clicked.connect(self._close_catch_up)
+        chead.addWidget(btn_close_cu)
+        cc.addLayout(chead)
+        self.catchup_view = QTextBrowser()
+        self.catchup_view.setObjectName("Doc")
+        self.catchup_view.setOpenLinks(False)
+        self.catchup_view.viewport().setAutoFillBackground(False)
+        self.catchup_view.setMaximumHeight(220)
+        self.catchup_view.setMinimumHeight(100)
+        cc.addWidget(self.catchup_view)
+        self.catchup_card.hide()
+        col.addSpacing(6)
+        col.addWidget(self.catchup_card, 0, Qt.AlignmentFlag.AlignHCenter)
 
         outer.addLayout(col)
         outer.addStretch(3)
@@ -649,9 +718,12 @@ class MainWindow(QMainWindow):
             state = "processing"
             cid = self.pipeline.current
             call = self.calls.get(cid) if cid else None
-            text, frac = self.status_text.get(cid, ("Обработка…", -1.0)) if cid else ("В очереди…", -1.0)
-            pct = f" {int(frac * 100)}%" if frac >= 0 else ""
-            tip = f"{text}{pct}" + (f"\n{call.title}" if call else "")
+            if cid and self.pipeline.is_cancelling(cid):
+                tip = "Отмена…" + (f"\n{call.title}" if call else "")
+            else:
+                text, frac = self.status_text.get(cid, ("Обработка…", -1.0)) if cid else ("В очереди…", -1.0)
+                pct = f" {int(frac * 100)}%" if frac >= 0 else ""
+                tip = f"{text}{pct}" + (f"\n{call.title}" if call else "")
         else:
             state, tip = "idle", "Ожидание"
         if state != self._tray_state or force:
@@ -684,6 +756,7 @@ class MainWindow(QMainWindow):
             ("Ctrl+,", lambda: self.open_settings()),
             ("Ctrl+Shift+C", self.copy_current),
             ("Ctrl+B", self.add_bookmark),
+            ("Ctrl+M", self.run_catch_up),
             ("Ctrl+K", self.show_ask),
             ("F1", lambda: self.show_help()),
             ("Delete", self.delete_current),
@@ -723,7 +796,7 @@ class MainWindow(QMainWindow):
     def recover_after_crash(self):
         # если приложение закрылось посреди работы, возвращаем созвонам понятный статус
         for call in storage.list_calls():
-            if call.status in ("recording", "queued", "importing", "transcribing", "summarizing"):
+            if call.status in ("recording", "queued", "importing", "transcribing", "diarizing", "summarizing"):
                 if call.summary():
                     call.save(status="done")
                 elif call.has_transcript():
@@ -827,6 +900,8 @@ class MainWindow(QMainWindow):
         if call is self.recording_call:
             return ("● запись", "red")
         if self.pipeline.is_busy(call.id):
+            if self.pipeline.is_cancelling(call.id):
+                return ("отмена…", "muted")
             _, frac = self.status_text.get(call.id, ("", -1.0))
             if call.status == "transcribing" and frac >= 0:
                 return (f"{int(frac * 100)}%", "accent")
@@ -849,7 +924,8 @@ class MainWindow(QMainWindow):
         item.setData(ROLE_SUB, " · ".join(sub))
         item.setData(ROLE_CHIP, self._chip(call))
         _, frac = self.status_text.get(call.id, ("", -1.0))
-        item.setData(ROLE_PROGRESS, frac if self.pipeline.is_busy(call.id) and frac >= 0 else None)
+        show_prog = self.pipeline.is_busy(call.id) and not self.pipeline.is_cancelling(call.id) and frac >= 0
+        item.setData(ROLE_PROGRESS, frac if show_prog else None)
         item.setToolTip(call.meta.get("error") or "")
 
     def refresh_item(self, call_id: str):
@@ -1014,11 +1090,14 @@ class MainWindow(QMainWindow):
         if not call or call is self.recording_call:
             return
         if self.pipeline.is_busy(call.id):
-            text, frac = self.status_text.get(call.id, ("В очереди…", -1.0))
-            pct = f"{int(frac * 100)}%" if frac >= 0 else ""
-            icon_name = {"summarizing": "sparkles", "diarizing": "users"}.get(call.status, "text")
-            self.banner.set("info", icon_name,
-                            text, pct, progress=frac, button=("Отменить", self.cancel_current))
+            if self.pipeline.is_cancelling(call.id):
+                self.banner.set("info", "clock", "Отмена обработки…", progress=-1.0)
+            else:
+                text, frac = self.status_text.get(call.id, ("В очереди…", -1.0))
+                pct = f"{int(frac * 100)}%" if frac >= 0 else ""
+                icon_name = {"summarizing": "sparkles", "diarizing": "users"}.get(call.status, "text")
+                self.banner.set("info", icon_name,
+                                text, pct, progress=frac, button=("Отменить", self.cancel_current))
         elif call.status == "error":
             self.banner.set("error", "alert", "Не получилось обработать запись",
                             call.meta.get("error", ""), button=("Повторить", self.retry_current))
@@ -1221,7 +1300,9 @@ class MainWindow(QMainWindow):
         call = self.current_call()
         if not call:
             return
-        if call.has_transcript():
+        if call.meta.get("failed_stage") == "speakers" and call.has_transcript() and call.tracks():
+            self.run_stages(["speakers", "summarize"])
+        elif call.has_transcript():
             self.run_stages(["summarize"])
         elif call.tracks():
             self.run_stages(["transcribe", "speakers", "summarize"])
@@ -1630,6 +1711,11 @@ class MainWindow(QMainWindow):
         self.tray_pause.setVisible(True)
         self.tray_mark.setVisible(True)
         self._update_marks_label()
+        self._close_catch_up()
+        self.live_label.setText("Фоновое распознавание включено" if cfg.get("live_transcribe") else "")
+        if cfg.get("live_transcribe"):
+            self.live_transcriber = live.LiveTranscriber(self.recorder, lambda: dict(self.cfg))
+            self.live_transcriber.start()
         self._update_pause_ui()
         self.rec_timer.start()
         self._follow_misses = 0
@@ -1639,6 +1725,53 @@ class MainWindow(QMainWindow):
         self.update_tray()
         if auto_app:
             self.notify("Запись началась", f"Звонок в {auto_app}. Запись остановится сама, когда звонок закончится.")
+
+    def _close_catch_up(self):
+        if self._catchup_job is not None:
+            self._catchup_job.stopped = True
+            self._catchup_job = None
+        self._catchup_text = ""
+        self.catchup_card.hide()
+        self.btn_catchup.setText("Что я пропустил?")
+
+    def run_catch_up(self):
+        if not self.recorder:
+            return
+        if self._catchup_job is not None:
+            self._close_catch_up()
+            return
+        if not llm.ready(self.cfg):
+            self.toast.show_message(f"Сначала {llm.not_ready_text(self.cfg)}.")
+            return
+        self._catchup_text = ""
+        self.catchup_title.setText("Готовлю сводку последних минут…")
+        render.show_placeholder(self.catchup_view, "Анализирую последние 3 минуты…", "")
+        self.catchup_card.show()
+        self.btn_catchup.setText("Остановить сводку")
+        rec = self.recorder
+        cfg = dict(self.cfg)
+        lt = self.live_transcriber
+        job = _CatchUpJob(lambda on_st, on_ch, stopped: live.catch_up(rec, cfg, lt, on_st, on_ch, stopped))
+        job.status.connect(lambda text, j=job: self.catchup_title.setText(text) if j is self._catchup_job else None)
+        job.chunk.connect(lambda ch, j=job: self._on_catchup_chunk(j, ch))
+        job.done.connect(lambda text, j=job: self._on_catchup_done(j, text))
+        job.failed.connect(lambda msg, j=job: self._on_catchup_done(j, f"**Не получилось:** {msg}"))
+        self._catchup_job = job
+        job.start()
+
+    def _on_catchup_chunk(self, job: _CatchUpJob, chunk: str):
+        if job is not self._catchup_job:
+            return
+        self._catchup_text += chunk
+        render.show_summary(self.catchup_view, self._catchup_text)
+
+    def _on_catchup_done(self, job: _CatchUpJob, text: str):
+        if job is not self._catchup_job:
+            return
+        self._catchup_job = None
+        self.catchup_title.setText("Что обсуждали последние минуты")
+        self.btn_catchup.setText("Что я пропустил?")
+        render.show_summary(self.catchup_view, text)
 
     def toggle_pause(self):
         if not self.recorder:
@@ -1686,6 +1819,10 @@ class MainWindow(QMainWindow):
         self.btn_record.setText(f"{word}  ·  {elapsed}")
         for key, track in self.recorder.tracks.items():
             self.meters[key][2].set_level(track.level)
+        if self.live_transcriber is not None:
+            _w, until = self.live_transcriber.snapshot()
+            if until > 0:
+                self.live_label.setText(f"Распознано в фоне: {fmt_duration(until)}")
         errors = self.recorder.errors()
         if errors:
             self.stop_recording(error="\n".join(errors))
@@ -1694,6 +1831,13 @@ class MainWindow(QMainWindow):
         if not self.recorder or not self.recording_call:
             return
         rec, call = self.recorder, self.recording_call
+        was_auto = self._auto_recording
+        self._close_catch_up()
+        live_words: list[dict] = []
+        live_until = 0.0
+        if self.live_transcriber is not None:
+            live_words, live_until = self.live_transcriber.stop()
+            self.live_transcriber = None
         self.follow_timer.stop()
         duration = rec.stop()
         self.rec_timer.stop()
@@ -1706,9 +1850,22 @@ class MainWindow(QMainWindow):
         self.tray_pause.setVisible(False)
         self.tray_mark.setVisible(False)
         self.marks_label.setText("")
+        self.live_label.setText("")
+
+        min_sec = int(self.cfg.get("auto_record_min_seconds") or 0)
+        if was_auto and not error and min_sec > 0 and duration < min_sec:
+            shutil.rmtree(call.path, ignore_errors=True)
+            self.calls.pop(call.id, None)
+            self.reload_list()
+            self.update_tray()
+            if self.isVisible():
+                self.toast.show_message(f"Короткая автозапись ({int(duration)} с) пропущена.")
+            return
 
         silent = rec.silent_tracks()
         call.save(status="recorded", duration=round(duration, 1))
+        if live_words and live_until >= 15.0:
+            live.save_live_cache(call.path, live_words, live_until)
         if error:
             call.save(status="error", error=f"Запись прервалась: {error}")
             QMessageBox.warning(self, "Запись", f"Запись прервалась:\n{error}")
@@ -1909,7 +2066,9 @@ class MainWindow(QMainWindow):
             return
         if self.pipeline.is_busy(call.id):
             self.pipeline.cancel(call.id)
-            self.banner.title.setText("Отмена…")
+            self.refresh_item(call.id)
+            self.update_banner()
+            self.update_tray()
         else:
             self.show_current()  # обработка уже закончилась, а баннер устарел — просто обновляем его
 

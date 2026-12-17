@@ -43,6 +43,10 @@ MIN_TALK = 6.0
 ABSORB_SIMILARITY = 0.4
 # «спикер» с речью короче этого — почти всегда обрывок соседней реплики: голос по нему не понять
 FRAGMENT_TALK = 3.0
+# У ONNX-модели nemo_en_titanet_small жёсткий предел маски — 12288 фреймов (~122.88 с при шаге 10 мс);
+# на более длинной непрерывной реплике onnxruntime падает с ошибкой broadcasting (12288 by N).
+# Режем длинные отрезки кусками не больше 30 с — безопасно с запасом и быстрее по памяти/CPU.
+MAX_EMBED_SECONDS = 30.0
 SAMPLE_RATE = 16000
 ME = "me"
 
@@ -53,7 +57,10 @@ class Cancelled(Exception):
 
 # ---------------- модели ----------------
 
-def _download(url: str, sha256: str, dst: Path, on_status: Callable[[str, float | None], None], label: str):
+def _download(url: str, sha256: str, dst: Path, on_status: Callable[[str, float | None], None], label: str,
+              cancelled: Callable[[], bool] = lambda: False):
+    if cancelled():
+        raise Cancelled()
     fd, name = tempfile.mkstemp(dir=dst.parent, suffix=".part")
     os.close(fd)  # в Windows файл с открытым дескриптором нельзя переименовать
     tmp = Path(name)
@@ -63,6 +70,8 @@ def _download(url: str, sha256: str, dst: Path, on_status: Callable[[str, float 
             total = int(r.headers.get("Content-Length") or 0)
             done = 0
             while chunk := r.read(1 << 16):
+                if cancelled():
+                    raise Cancelled()
                 f.write(chunk)
                 h.update(chunk)
                 done += len(chunk)
@@ -74,14 +83,15 @@ def _download(url: str, sha256: str, dst: Path, on_status: Callable[[str, float 
         tmp.unlink(missing_ok=True)
 
 
-def ensure_models(on_status: Callable[[str, float | None], None]) -> tuple[Path, Path]:
+def ensure_models(on_status: Callable[[str, float | None], None],
+                  cancelled: Callable[[], bool] = lambda: False) -> tuple[Path, Path]:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     seg = MODELS_DIR / SEGMENTATION["file"]
     emb = MODELS_DIR / EMBEDDING["file"]
     label = "Загрузка моделей для определения говорящих (~47 МБ, только в первый раз)…"
     if not seg.exists():
         archive = MODELS_DIR / "segmentation.tar.bz2"
-        _download(SEGMENTATION["url"], SEGMENTATION["sha256"], archive, on_status, label)
+        _download(SEGMENTATION["url"], SEGMENTATION["sha256"], archive, on_status, label, cancelled)
         try:
             with tarfile.open(archive) as tar:
                 src = tar.extractfile(SEGMENTATION["member"])
@@ -93,7 +103,7 @@ def ensure_models(on_status: Callable[[str, float | None], None]) -> tuple[Path,
         finally:
             archive.unlink(missing_ok=True)
     if not emb.exists():
-        _download(EMBEDDING["url"], EMBEDDING["sha256"], emb, on_status, label)
+        _download(EMBEDDING["url"], EMBEDDING["sha256"], emb, on_status, label, cancelled)
     return seg, emb
 
 
@@ -106,6 +116,8 @@ def diarize(audio: np.ndarray, num_speakers: int, on_progress: Callable[[float],
 
     if audio.size < SAMPLE_RATE * 2:
         return []
+    if cancelled():
+        raise Cancelled()
     threads = max(1, (os.cpu_count() or 4) - 2)
     seg, emb = models
     cfg = so.OfflineSpeakerDiarizationConfig(
@@ -126,8 +138,11 @@ def diarize(audio: np.ndarray, num_speakers: int, on_progress: Callable[[float],
     sd = so.OfflineSpeakerDiarization(cfg)
 
     def callback(done, total):
+        # sherpa-onnx игнорирует возвращаемое значение callback, но исключение прерывает process() сразу
+        if cancelled():
+            raise Cancelled()
         on_progress(done / total if total else 0.0)
-        return 1 if cancelled() else 0
+        return 0
 
     result = sd.process(audio, callback=callback)
     if cancelled():
@@ -142,7 +157,7 @@ def _extractor(models: tuple[Path, Path]):
     return so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=str(models[1]), num_threads=threads))
 
 
-def _embed(extractor, chunk: np.ndarray) -> np.ndarray:
+def _embed_piece(extractor, chunk: np.ndarray) -> np.ndarray:
     stream = extractor.create_stream()
     stream.accept_waveform(SAMPLE_RATE, chunk)
     stream.input_finished()
@@ -150,16 +165,44 @@ def _embed(extractor, chunk: np.ndarray) -> np.ndarray:
     return v / (np.linalg.norm(v) or 1.0)
 
 
-def _mean_voice(spans: list[tuple[float, float]], audio: np.ndarray, extractor, limit: float = 30.0) -> np.ndarray | None:
+def _embed(extractor, chunk: np.ndarray, cancelled: Callable[[], bool] = lambda: False) -> np.ndarray:
+    max_samples = int(MAX_EMBED_SECONDS * SAMPLE_RATE)
+    if chunk.size <= max_samples:
+        if cancelled():
+            raise Cancelled()
+        return _embed_piece(extractor, chunk)
+    vectors = []
+    for offset in range(0, chunk.size, max_samples):
+        if cancelled():
+            raise Cancelled()
+        piece = chunk[offset:offset + max_samples]
+        if piece.size < SAMPLE_RATE and vectors:
+            continue
+        vectors.append(_embed_piece(extractor, piece))
+    m = np.mean(vectors, axis=0)
+    return m / (np.linalg.norm(m) or 1.0)
+
+
+def _mean_voice(spans: list[tuple[float, float]], audio: np.ndarray, extractor, limit: float = 30.0,
+                cancelled: Callable[[], bool] = lambda: False) -> np.ndarray | None:
     """Средний «отпечаток» по самым длинным отрезкам (края обрезаем — там бывает чужая речь)."""
+    max_samples = int(MAX_EMBED_SECONDS * SAMPLE_RATE)
     vectors, total = [], 0.0
     for s, e in sorted(spans, key=lambda x: x[0] - x[1]):
         s, e = s + 0.2, e - 0.2
         chunk = audio[int(s * SAMPLE_RATE):int(e * SAMPLE_RATE)]
         if chunk.size < SAMPLE_RATE:
             continue
-        vectors.append(_embed(extractor, chunk))
-        total += e - s
+        for offset in range(0, chunk.size, max_samples):
+            if cancelled():
+                raise Cancelled()
+            piece = chunk[offset:offset + max_samples]
+            if piece.size < SAMPLE_RATE:
+                continue
+            vectors.append(_embed_piece(extractor, piece))
+            total += piece.size / SAMPLE_RATE
+            if total >= limit or len(vectors) >= 12:
+                break
         if total >= limit or len(vectors) >= 12:
             break
     if not vectors:
@@ -169,7 +212,7 @@ def _mean_voice(spans: list[tuple[float, float]], audio: np.ndarray, extractor, 
 
 
 def merge_clusters(turns: list[tuple[float, float, int]], audio: np.ndarray, models: tuple[Path, Path],
-                   max_speakers: int = 0) -> list[tuple[float, float, int]]:
+                   max_speakers: int = 0, cancelled: Callable[[], bool] = lambda: False) -> list[tuple[float, float, int]]:
     """Склеивает одного человека, разбитого на нескольких спикеров.
 
     1. Спикеры с очень похожими голосами (MERGE_SIMILARITY) — один человек.
@@ -185,8 +228,10 @@ def merge_clusters(turns: list[tuple[float, float, int]], audio: np.ndarray, mod
         spans.setdefault(k, []).append((s, e))
     if len(talk) < 2:
         return turns
+    if cancelled():
+        raise Cancelled()
     extractor = _extractor(models)
-    voice = {k: v for k in talk if (v := _mean_voice(spans[k], audio, extractor)) is not None}
+    voice = {k: v for k in talk if (v := _mean_voice(spans[k], audio, extractor, cancelled=cancelled)) is not None}
     parent = {k: k for k in talk}
 
     def root(k: int) -> int:
@@ -238,39 +283,23 @@ def merge_clusters(turns: list[tuple[float, float, int]], audio: np.ndarray, mod
 # ---------------- «отпечатки» голосов ----------------
 
 def voice_embeddings(paragraphs: list[dict], audio_for: Callable[[str], np.ndarray | None],
-                     models: tuple[Path, Path]) -> dict[str, list[float]]:
+                     models: tuple[Path, Path],
+                     cancelled: Callable[[], bool] = lambda: False) -> dict[str, list[float]]:
     """Средний вектор голоса каждого говорящего — по его самым длинным репликам (до минуты речи)."""
-    import sherpa_onnx as so
-
-    threads = max(1, (os.cpu_count() or 4) - 2)
-    extractor = so.SpeakerEmbeddingExtractor(
-        so.SpeakerEmbeddingExtractorConfig(model=str(models[1]), num_threads=threads)
-    )
+    if cancelled():
+        raise Cancelled()
+    extractor = _extractor(models)
     result: dict[str, list[float]] = {}
     for sid in speaker_ids(paragraphs):
+        if cancelled():
+            raise Cancelled()
         audio = audio_for(sid)
         if audio is None:
             continue
-        # края реплик обрезаем: там бывает хвост чужой речи
-        spans = sorted(((p["start"] + 0.2, p["end"] - 0.2) for p in paragraphs
-                        if p.get("speaker") == sid and p["end"] - p["start"] >= 1.2),
-                       key=lambda s: s[0] - s[1])
-        vectors, total = [], 0.0
-        for s, e in spans[:12]:
-            chunk = audio[int(s * SAMPLE_RATE):int(e * SAMPLE_RATE)]
-            if chunk.size < SAMPLE_RATE:
-                continue
-            stream = extractor.create_stream()
-            stream.accept_waveform(SAMPLE_RATE, chunk)
-            stream.input_finished()
-            v = np.asarray(extractor.compute(stream), dtype=np.float32)
-            vectors.append(v / (np.linalg.norm(v) or 1.0))
-            total += e - s
-            if total >= 60:
-                break
-        if vectors:
-            m = np.mean(vectors, axis=0)
-            result[sid] = [round(float(x), 5) for x in m / (np.linalg.norm(m) or 1.0)]
+        spans = [(p["start"], p["end"]) for p in paragraphs if p.get("speaker") == sid and p["end"] - p["start"] >= 1.2]
+        m = _mean_voice(spans, audio, extractor, limit=60.0, cancelled=cancelled)
+        if m is not None:
+            result[sid] = [round(float(x), 5) for x in m]
     return result
 
 

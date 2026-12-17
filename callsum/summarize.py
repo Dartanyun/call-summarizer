@@ -73,13 +73,14 @@ def _blocks(transcript: str, task: str) -> list[llm.Block]:
 
 
 def identify_speakers(cfg: dict, transcript: str, labels: list[str], vocabulary: list[str] = (),
-                      hint: str = "") -> dict[str, tuple[str, bool]]:
+                      hint: str = "", cancelled: Callable[[], bool] = lambda: False) -> dict[str, tuple[str, bool]]:
     """Имена участников по контексту: {метка: (имя, уверенно ли)}. hint — например, список приглашённых."""
     task = "\n\n".join(filter(None, [
         vocabulary_note(list(vocabulary)), hint,
         NAMES_INSTRUCTIONS.format(labels=", ".join(f"«{x}»" for x in labels)),
     ]))
-    data = llm.complete_json(cfg, SYSTEM_PROMPT, _blocks(transcript, task), NAMES_SCHEMA) or {}
+    data = llm.complete_json(cfg, SYSTEM_PROMPT, _blocks(transcript, task), NAMES_SCHEMA,
+                             cancelled=cancelled, effort="low") or {}
     result = {}
     for item in data.get("speakers", []):
         if not isinstance(item, dict):
