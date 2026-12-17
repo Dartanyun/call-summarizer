@@ -129,6 +129,7 @@ class SettingsDialog(QDialog):
         bottom.addWidget(buttons)
         outer.addLayout(bottom)
         self._on_backend()
+        self._on_stt_backend()
         self._on_template()
 
     def _add_page(self, build):
@@ -295,6 +296,10 @@ class SettingsDialog(QDialog):
         row.addWidget(reset)
         pv.addLayout(row)
         v.addWidget(self.prompt_box)
+        self.summary_context_prev = QCheckBox("Учитывать открытые задачи и вопросы с прошлого похожего созвона")
+        self.summary_context_prev.setChecked(cfg.get("summary_context_prev", True))
+        self.summary_context_prev.setToolTip("Помогает отслеживать на регулярных встречах, какие задачи закрыли, а какие перенеслись.")
+        v.addWidget(self.summary_context_prev)
         layout.addWidget(g)
 
         g = QGroupBox("Итоги недели")
@@ -307,18 +312,52 @@ class SettingsDialog(QDialog):
 
     def _page_recognition(self, layout: QVBoxLayout):
         cfg = self.cfg
-        g = QGroupBox("Распознавание речи (локально, Whisper)")
+        g = QGroupBox("Распознавание речи")
+        f = QFormLayout(g)
+        self.stt_backend = _combo(config.STT_BACKENDS, cfg.get("stt_backend", "local"))
+        self.stt_backend.currentIndexChanged.connect(self._on_stt_backend)
+        f.addRow("Движок:", self.stt_backend)
+        self.language = _combo(config.LANGUAGES, cfg["language"])
+        f.addRow("Язык созвонов:", self.language)
+        layout.addWidget(g)
+
+        self.stt_local_box = g = QGroupBox("Локальный Whisper (звук не покидает компьютер)")
         f = QFormLayout(g)
         self.whisper_model = _combo(config.WHISPER_MODELS, cfg["whisper_model"])
         f.addRow("Модель:", self.whisper_model)
-        self.language = _combo(config.LANGUAGES, cfg["language"])
-        f.addRow("Язык созвонов:", self.language)
         self.device = _combo(config.WHISPER_DEVICES, cfg.get("whisper_device", "auto"))
         f.addRow("Устройство:", self.device)
         from . import transcribe
 
         f.addRow("", _hint("Видеокарта NVIDIA найдена — распознавание будет в разы быстрее." if transcribe.cuda_available()
-                           else "Видеокарта NVIDIA не найдена — распознавание идёт на процессоре."))
+                           else "Видеокарта NVIDIA не найдена — распознавание идёт на процессоре. "
+                                "Для быстрой работы на процессоре рекомендуем large-v3-turbo."))
+        layout.addWidget(g)
+
+        self.stt_cloud_box = g = QGroupBox("Облачное распознавание («турбо-режим» — за секунды)")
+        f = QFormLayout(g)
+        self.stt_api_key = _secret(cfg.get("stt_api_key", ""), "gsk_… (Groq) или sk-… (OpenAI)")
+        f.addRow("API-ключ:", self.stt_api_key)
+        self.stt_model = QLineEdit(cfg.get("stt_model", ""))
+        self.stt_model.setPlaceholderText("по умолчанию: whisper-large-v3-turbo (Groq) или whisper-1 (OpenAI)")
+        f.addRow("Модель:", self.stt_model)
+        self.stt_url = QLineEdit(cfg.get("stt_url", ""))
+        self.stt_url.setPlaceholderText("по умолчанию — официальный адрес Groq / OpenAI")
+        f.addRow("Свой адрес API:", self.stt_url)
+        row = QHBoxLayout()
+        self.stt_status = _hint('Часовой созвон распознаётся за ~15 секунд. Ключ Groq можно получить на '
+                                '<a href="https://console.groq.com/keys">console.groq.com</a>. '
+                                "Внимание: в этом режиме аудио отправляется на сервер выбранного провайдера.",
+                                links=True)
+        row.addWidget(self.stt_status, 1)
+        b = QPushButton("Проверить")
+        b.clicked.connect(self._check_cloud_stt)
+        row.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        f.addRow(row)
+        layout.addWidget(g)
+
+        g = QGroupBox("Параметры обработки")
+        f = QFormLayout(g)
         self.denoise = QCheckBox("Шумоподавление перед распознаванием")
         self.denoise.setChecked(bool(cfg.get("denoise")))
         self.denoise.setToolTip("Убирает гул и постоянный шум (вентилятор, улица). Запись при этом не меняется.")
@@ -328,6 +367,11 @@ class SettingsDialog(QDialog):
         self.diarize.setToolTip("Ваши реплики определяются по микрофону, собеседники различаются по голосу.\n"
                                 "Число участников можно уточнить у конкретного созвона в меню «⋯».")
         f.addRow(self.diarize)
+        self.live_transcribe = QCheckBox("Распознавать в фоне прямо во время записи")
+        self.live_transcribe.setChecked(bool(cfg.get("live_transcribe")))
+        self.live_transcribe.setToolTip("Созвон распознаётся кусками по ходу разговора — после остановки записи "
+                                        "саммари будет готово почти сразу, а кнопка «Что я пропустил?» сработает быстрее.")
+        f.addRow(self.live_transcribe)
         self.auto = QCheckBox("Сразу распознавать и делать саммари после остановки записи")
         self.auto.setChecked(cfg["auto_process"])
         f.addRow(self.auto)
@@ -418,6 +462,10 @@ class SettingsDialog(QDialog):
         self.auto_record.setToolTip("Звонок замечается, когда одно из приложений ниже начинает брать звук с микрофона.\n"
                                     "Запись, начатая автоматически, сама остановится, когда звонок закончится.")
         f.addRow("Автозапись звонков:", self.auto_record)
+        self.auto_record_min = _combo([(str(s), label) for s, label in config.AUTO_RECORD_MIN],
+                                      str(cfg.get("auto_record_min_seconds", 15)))
+        self.auto_record_min.setToolTip("Случайные короткие включения микрофона в Discord/Telegram не будут засорять список.")
+        f.addRow("Пропускать автозаписи:", self.auto_record_min)
         self.call_apps = QLineEdit(cfg.get("call_apps") or callwatch.DEFAULT_APPS)
         self.call_apps.setToolTip("Части названий приложений через запятую.")
         self.call_apps.setCursorPosition(0)  # длинный список — показываем его начало, а не конец
@@ -506,6 +554,23 @@ class SettingsDialog(QDialog):
         f.addRow(_hint("Заметка получает дату, участников ссылками [[Имя]], встречу из календаря и тег «созвон»; "
                        "транскрипт — в свёрнутом блоке. Вручную — кнопка экспорта над саммари."))
         layout.addWidget(g)
+
+        g = QGroupBox("MCP-сервер для ИИ-агентов (Claude Code, Codex, Antigravity, Cursor)")
+        f = QFormLayout(g)
+        cmd = [*osdeps.app_command(), "--mcp"]
+        cmd_label = QLineEdit(" ".join(cmd))
+        cmd_label.setReadOnly(True)
+        row = QHBoxLayout()
+        row.addWidget(cmd_label, 1)
+        b = QPushButton("Скопировать JSON")
+        b.clicked.connect(lambda: self._copy_mcp_config(cmd))
+        row.addWidget(b)
+        f.addRow("Команда:", row)
+        self.mcp_status = _hint("Даёт локальному ИИ-агенту инструменты list_calls, search_calls, get_call_summary, "
+                                "get_call_transcript и list_open_tasks поверх ваших созвонов на этом компьютере.")
+        f.addRow(self.mcp_status)
+        layout.addWidget(g)
+
         layout.addWidget(_hint("Токены хранятся в файле настроек на этом компьютере. Задачи отправляются, "
                                "только когда вы нажимаете кнопку в окне «Задачи»."))
 
@@ -522,6 +587,17 @@ class SettingsDialog(QDialog):
         f.addRow("Записи:", _hint(str(config.CALLS_DIR)))
         layout.addWidget(g)
 
+        g = QGroupBox("Оперативная память")
+        f = QFormLayout(g)
+        row = QHBoxLayout()
+        self.ram_status = _hint("Модель Whisper автоматически выгружается из памяти через минуту простоя после обработки.")
+        row.addWidget(self.ram_status, 1)
+        b = QPushButton("Освободить сейчас")
+        b.clicked.connect(self._free_memory)
+        row.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        f.addRow(row)
+        layout.addWidget(g)
+
     # ---------------- поведение ----------------
 
     def _on_backend(self):
@@ -530,6 +606,36 @@ class SettingsDialog(QDialog):
         self.ollama_box.setVisible(ollama)
         if ollama and self.ollama_model.count() <= 1:
             self._refresh_ollama()
+
+    def _on_stt_backend(self):
+        local = self.stt_backend.currentData() == "local"
+        self.stt_local_box.setVisible(local)
+        self.stt_cloud_box.setVisible(not local)
+
+    def _check_cloud_stt(self):
+        from . import transcribe
+
+        cfg = {
+            "stt_backend": self.stt_backend.currentData(),
+            "stt_api_key": self.stt_api_key.text().strip(),
+            "stt_model": self.stt_model.text().strip(),
+            "stt_url": self.stt_url.text().strip(),
+        }
+        self.bg.run(self.stt_status, lambda: transcribe.check_cloud_stt(cfg))
+
+    def _copy_mcp_config(self, cmd: list[str]):
+        import json
+
+        snippet = json.dumps({"mcpServers": {"call-summarizer": {"command": cmd[0], "args": cmd[1:]}}},
+                             ensure_ascii=False, indent=2)
+        QApplication.clipboard().setText(snippet)
+        self.mcp_status.setText("JSON-конфиг скопирован в буфер обмена.")
+
+    def _free_memory(self):
+        from . import transcribe
+
+        transcribe.unload_model()
+        self.ram_status.setText("Модель выгружена, неиспользуемая память возвращена системе.")
 
     def _on_template(self):
         self.prompt_box.setVisible(self.template.currentData() == templates.CUSTOM)
@@ -631,6 +737,7 @@ class SettingsDialog(QDialog):
             tray_on_close=self.tray_on_close.isChecked(),
             autostart=self.autostart.isChecked(),
             auto_record=self.auto_record.currentData(),
+            auto_record_min_seconds=int(self.auto_record_min.currentData()),
             call_apps="" if self.call_apps.text().strip() == callwatch.DEFAULT_APPS else self.call_apps.text().strip(),
             notifications=self.notifications.currentData(),
             audio_retention_days=int(self.retention.currentData()),
@@ -643,7 +750,13 @@ class SettingsDialog(QDialog):
             ollama_model=self.ollama_model.currentText().strip(),
             summary_template=self.template.currentData(),
             summary_prompt=self.prompt.toPlainText().strip() or config.DEFAULT_PROMPT,
+            summary_context_prev=self.summary_context_prev.isChecked(),
             digest_schedule=self.digest.currentData(),
+            stt_backend=self.stt_backend.currentData(),
+            stt_api_key=self.stt_api_key.text().strip(),
+            stt_model=self.stt_model.text().strip(),
+            stt_url=self.stt_url.text().strip(),
+            live_transcribe=self.live_transcribe.isChecked(),
             whisper_model=self.whisper_model.currentData(),
             language=self.language.currentData(),
             whisper_device=self.device.currentData(),

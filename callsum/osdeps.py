@@ -1,10 +1,14 @@
 """Различия между Linux и Windows: запуск процессов, ffmpeg, имя пользователя."""
 
+import ctypes
+import gc
 import getpass
 import os
 import shutil
 import subprocess
 import sys
+import threading
+from collections.abc import Callable
 
 IS_WIN = sys.platform == "win32"
 # готовая сборка (PyInstaller): программа — один исполняемый файл, а не python -m callsum
@@ -28,6 +32,85 @@ def _prepare(kw: dict) -> dict:
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, **_prepare(kw))
+
+
+def run_cancellable(
+    cmd: list[str],
+    cancelled: Callable[[], bool] | None = None,
+    on_cancel: Callable[[], BaseException] | None = None,
+    **kw,
+) -> subprocess.CompletedProcess:
+    """Как run(), но останавливает процесс, как только cancelled() вернёт True."""
+    if cancelled is None:
+        return run(cmd, **kw)
+    if cancelled():
+        raise (on_cancel() if on_cancel else InterruptedError("Cancelled"))
+    kw = _prepare(dict(kw))
+    capture = kw.pop("capture_output", False)
+    stdin_data = kw.pop("input", None)
+    if capture:
+        kw["stdout"] = subprocess.PIPE
+        kw["stderr"] = subprocess.PIPE
+    if stdin_data is not None:
+        kw["stdin"] = subprocess.PIPE
+    proc = subprocess.Popen(cmd, **kw)
+    out_buf: list = []
+    err_buf: list = []
+
+    def _drain(stream, dst: list):
+        try:
+            dst.append(stream.read())
+        except OSError:
+            pass
+
+    def _feed(stream, data):
+        try:
+            stream.write(data)
+            stream.close()
+        except OSError:
+            pass
+
+    readers = []
+    if stdin_data is not None and proc.stdin is not None:
+        t = threading.Thread(target=_feed, args=(proc.stdin, stdin_data), daemon=True)
+        t.start()
+        readers.append(t)
+    if proc.stdout is not None:
+        t = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+        t.start()
+        readers.append(t)
+    if proc.stderr is not None:
+        t = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+        t.start()
+        readers.append(t)
+
+    try:
+        while proc.poll() is None:
+            if cancelled():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                for t in readers:
+                    t.join(timeout=1)
+                raise (on_cancel() if on_cancel else InterruptedError("Cancelled"))
+            try:
+                proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    for t in readers:
+        t.join(timeout=2)
+    empty = "" if (kw.get("text") or kw.get("universal_newlines")) else b""
+    stdout = out_buf[0] if out_buf else (empty if capture else None)
+    stderr = err_buf[0] if err_buf else (empty if capture else None)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def popen(cmd: list[str], **kw) -> subprocess.Popen:
@@ -229,3 +312,19 @@ def check_proxy(text: str, url: str = "https://api.anthropic.com/v1/models", tim
 
 def user_id() -> str:
     return str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
+
+
+def trim_memory() -> None:
+    """Возвращает освобождённую память системе (важно после выгрузки Whisper/ONNX и больших буферов PCM)."""
+    gc.collect()
+    if IS_WIN:
+        try:
+            proc = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.psapi.EmptyWorkingSet(proc)
+        except (AttributeError, OSError):
+            pass
+    else:
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (AttributeError, OSError):
+            pass
