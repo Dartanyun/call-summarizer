@@ -39,6 +39,7 @@ WHISPER_MODELS = [
     ("medium", "medium — баланс (~1.5 ГБ)"),
     ("large-v3-turbo", "large-v3-turbo — точно и довольно быстро (~1.6 ГБ)"),
     ("large-v3", "large-v3 — максимальная точность, медленно (~3 ГБ)"),
+    ("gigaam-v4", "GigaAM-v4 — русский, быстро без видеокарты (~250 МБ)"),
 ]
 
 THEMES = [
@@ -66,7 +67,7 @@ WHISPER_DEVICES = [
 ]
 
 STT_BACKENDS = [
-    ("local", "Локально (Whisper на этом компьютере)"),
+    ("local", "Локально (на этом компьютере)"),
     ("groq", "Облако · Groq (whisper-large-v3-turbo — за секунды)"),
     ("openai", "Облако · OpenAI / совместимый API"),
 ]

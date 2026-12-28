@@ -20,7 +20,7 @@ datas = (
 # своих правил для PyInstaller у этих библиотек нет: забираем их .so/.dll явно
 binaries = collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("sherpa_onnx")
 hiddenimports = ["callsum.selfcheck", "callsum.kde_hotkey", "callsum.help_view", "callsum.tasks_dialog",
-                 "callsum.installs", "callsum.mcp_server", "callsum.live"]
+                 "callsum.installs", "callsum.mcp_server", "callsum.live", "callsum.gigaam"]
 if IS_WIN:
     # cuBLAS для видеокарты NVIDIA (~550 МБ) — только если в окружении сборки стоит extra [cuda];
     # osdeps.load_cuda_libs найдёт его в _internal/nvidia/cublas/bin
