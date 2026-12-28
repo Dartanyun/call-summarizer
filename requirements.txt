@@ -1,5 +1,6 @@
 PySide6>=6.6
 faster-whisper>=1.1
+onnxruntime
 anthropic>=1.15
 socksio>=1,<2
 sherpa-onnx>=1.12

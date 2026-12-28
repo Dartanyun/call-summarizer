@@ -22,7 +22,7 @@
 
 | | Linux | Windows |
 |---|---|---|
-| записи, модели, итоги | `~/.local/share/call-summarizer` | `%LOCALAPPDATA%\CallSummarizer` |
+| записи, модели GigaAM и голосов, итоги | `~/.local/share/call-summarizer` | `%LOCALAPPDATA%\CallSummarizer` |
 | настройки и ключи | `~/.config/call-summarizer/config.json` | `%APPDATA%\CallSummarizer\config.json` |
 | модели Whisper | `~/.cache/huggingface` | `%USERPROFILE%\.cache\huggingface` |
 

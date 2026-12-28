@@ -321,7 +321,7 @@ class SettingsDialog(QDialog):
         f.addRow("Язык созвонов:", self.language)
         layout.addWidget(g)
 
-        self.stt_local_box = g = QGroupBox("Локальный Whisper (звук не покидает компьютер)")
+        self.stt_local_box = g = QGroupBox("Локальное распознавание (звук не покидает компьютер)")
         f = QFormLayout(g)
         self.whisper_model = _combo(config.WHISPER_MODELS, cfg["whisper_model"])
         f.addRow("Модель:", self.whisper_model)
@@ -329,9 +329,14 @@ class SettingsDialog(QDialog):
         f.addRow("Устройство:", self.device)
         from . import transcribe
 
-        f.addRow("", _hint("Видеокарта NVIDIA найдена — распознавание будет в разы быстрее." if transcribe.cuda_available()
-                           else "Видеокарта NVIDIA не найдена — распознавание идёт на процессоре. "
-                                "Для быстрой работы на процессоре рекомендуем large-v3-turbo."))
+        self._device_hint = (
+            "Видеокарта NVIDIA найдена — Whisper будет работать в разы быстрее." if transcribe.cuda_available()
+            else "Видеокарта NVIDIA не найдена — распознавание идёт на процессоре. "
+                 "Для быстрой работы на процессоре рекомендуем large-v3-turbo.")
+        self.model_hint = _hint("")
+        f.addRow("", self.model_hint)
+        self.whisper_model.currentIndexChanged.connect(self._on_model)
+        self._on_model()
         layout.addWidget(g)
 
         self.stt_cloud_box = g = QGroupBox("Облачное распознавание («турбо-режим» — за секунды)")
@@ -590,7 +595,7 @@ class SettingsDialog(QDialog):
         g = QGroupBox("Оперативная память")
         f = QFormLayout(g)
         row = QHBoxLayout()
-        self.ram_status = _hint("Модель Whisper автоматически выгружается из памяти через минуту простоя после обработки.")
+        self.ram_status = _hint("Модель распознавания автоматически выгружается из памяти через минуту простоя после обработки.")
         row.addWidget(self.ram_status, 1)
         b = QPushButton("Освободить сейчас")
         b.clicked.connect(self._free_memory)
@@ -611,6 +616,16 @@ class SettingsDialog(QDialog):
         local = self.stt_backend.currentData() == "local"
         self.stt_local_box.setVisible(local)
         self.stt_cloud_box.setVisible(not local)
+
+    def _on_model(self):
+        from . import gigaam
+
+        is_gigaam = self.whisper_model.currentData() == gigaam.MODEL_NAME
+        self.device.setEnabled(not is_gigaam)
+        self.model_hint.setText(
+            "GigaAM-v4 распознаёт только русский и английский и всегда работает на процессоре. "
+            "Словарь при распознавании не учитывает — он поможет только при составлении саммари."
+            if is_gigaam else self._device_hint)
 
     def _check_cloud_stt(self):
         from . import transcribe

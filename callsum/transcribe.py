@@ -1,4 +1,4 @@
-"""Распознавание речи: локально через faster-whisper или в облаке (Groq / OpenAI Whisper API)."""
+"""Распознавание речи: локально (faster-whisper или GigaAM) либо в облаке (Groq / OpenAI Whisper API)."""
 
 import os
 import sys
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import osdeps
+from . import gigaam, osdeps, speakers
 
 SAMPLE_RATE = 16000
 CLOUD_CHUNK_SECONDS = 900  # 15 минут в Opus 32k ≈ 3.6 МБ — с большим запасом ниже лимита 25 МБ
@@ -50,10 +50,12 @@ def model_cached(name: str) -> bool:
 
 
 def unload_model() -> None:
-    """Выгружает модель Whisper из оперативной памяти и возвращает страницы системе."""
+    """Выгружает модель распознавания из оперативной памяти и возвращает страницы системе."""
     global _model, _model_key
+    had_gigaam = gigaam.loaded()
+    gigaam.unload()
     with _model_lock:
-        if _model is None and _model_key is None:
+        if _model is None and _model_key is None and not had_gigaam:
             return
         _model = None
         _model_key = None
@@ -285,6 +287,19 @@ def _transcribe_cloud(
     return words
 
 
+def _transcribe_gigaam(audio: np.ndarray, on_status: Callable[[str, float | None], None],
+                       cancelled: Callable[[], bool], time_offset: float, cpu_threads: int | None) -> list[dict]:
+    global device_used
+    if _model is not None:
+        unload_model()  # модель сменили в настройках — не держим в памяти обе
+    try:
+        words = gigaam.transcribe(audio, on_status, cancelled, time_offset, cpu_threads)
+    except speakers.Cancelled as e:
+        raise Cancelled() from e
+    device_used = "cpu"
+    return words
+
+
 def transcribe_pcm(
     audio: np.ndarray,
     model_name: str,
@@ -300,6 +315,9 @@ def transcribe_pcm(
     """Распознаёт уже декодированный float32 PCM (16 kHz моно) и сдвигает таймкоды на time_offset."""
     if stt_cfg and (stt_cfg.get("stt_backend") or "local") != "local":
         return _transcribe_cloud(audio, stt_cfg, language, on_status, cancelled, list(vocabulary), time_offset)
+    if model_name == gigaam.MODEL_NAME:
+        return _transcribe_gigaam(audio, on_status, cancelled, time_offset, cpu_threads)
+    gigaam.unload()
 
     local = True
     if not _model_key or _model_key[0] != model_name:
@@ -372,7 +390,7 @@ def transcribe(
     on_status(текст, доля 0..1 или None для неопределённого прогресса).
     """
     use_cloud = bool(stt_cfg and (stt_cfg.get("stt_backend") or "local") != "local")
-    if not use_cloud and (not _model_key or _model_key[0] != model_name):
+    if not use_cloud and model_name != gigaam.MODEL_NAME and (not _model_key or _model_key[0] != model_name):
         local = model_cached(model_name)
         on_status(f"Загрузка модели {model_name}…" if local else
                   f"Скачивание модели {model_name} (один раз, это может занять несколько минут)…", None)
