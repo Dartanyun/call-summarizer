@@ -4,11 +4,23 @@
 [![Скачивания](https://img.shields.io/github/downloads/Dartanyun/call-summarizer/total?label=downloads&color=2ea44f)](https://github.com/Dartanyun/call-summarizer/releases)
 [![CI](https://github.com/Dartanyun/call-summarizer/actions/workflows/ci.yml/badge.svg)](https://github.com/Dartanyun/call-summarizer/actions/workflows/ci.yml)
 [![Windows](https://github.com/Dartanyun/call-summarizer/actions/workflows/windows.yml/badge.svg)](https://github.com/Dartanyun/call-summarizer/actions/workflows/windows.yml)
+[![Покрытие тестами](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FDartanyun%2Fcall-summarizer%2Fstats%2Fcoverage.json)](https://github.com/Dartanyun/call-summarizer/actions/workflows/ci.yml)
 [![Платформы](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2010%2F11-informational)](#установка)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Qt](https://img.shields.io/badge/UI-Qt%206%20%28PySide6%29-41CD52?logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
-[![Claude](https://img.shields.io/badge/summary-Claude%20API-D97757?logo=claude&logoColor=white)](https://docs.claude.com/)
 [![Лицензия](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Qt](https://img.shields.io/badge/Qt%206-PySide6-41CD52?logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
+[![Whisper](https://img.shields.io/badge/Whisper-faster--whisper-412991)](https://github.com/SYSTRAN/faster-whisper)
+[![GigaAM](https://img.shields.io/badge/GigaAM-v4-21A038)](https://huggingface.co/ai-sage/GigaAM-v4)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX-Runtime-005CED?logo=onnx&logoColor=white)](https://onnxruntime.ai/)
+[![sherpa-onnx](https://img.shields.io/badge/speakers-sherpa--onnx-5B4B8A)](https://github.com/k2-fsa/sherpa-onnx)
+[![CUDA](https://img.shields.io/badge/NVIDIA-CUDA-76B900?logo=nvidia&logoColor=white)](#распознавание)
+[![FFmpeg](https://img.shields.io/badge/FFmpeg-Opus-007808?logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
+[![Claude](https://img.shields.io/badge/summary-Claude%20API-D97757?logo=claude&logoColor=white)](https://docs.claude.com/)
+[![Ollama](https://img.shields.io/badge/local%20LLM-Ollama-000000?logo=ollama&logoColor=white)](#модель-для-саммари)
+[![MCP](https://img.shields.io/badge/MCP-server-4B5563?logo=modelcontextprotocol&logoColor=white)](#интеграции)
+[![Ruff](https://img.shields.io/badge/lint-Ruff-D7FF64?logo=ruff&logoColor=black)](https://docs.astral.sh/ruff/)
+[![pytest](https://img.shields.io/badge/tests-pytest-0A9EDC?logo=pytest&logoColor=white)](tests)
 
 Программа для Linux (Debian, KDE, GNOME и др.) и Windows 10/11. Записывает созвон, распознаёт речь
 на вашем компьютере, подписывает, кто что сказал, и делает саммари с решениями и задачами — через Claude,
@@ -327,6 +339,13 @@ python3 packaging/build.py
 
 Результат появится в `dist/`; для `.deb` нужен `dpkg-deb`, для установщика Windows —
 [Inno Setup 6](https://jrsoftware.org/isdl.php).
+
+Тесты запускаются без экрана, сети и моделей; `--cov` покажет покрытие кода:
+
+```bash
+python3 -m pip install -e ".[test]"
+python3 -m pytest --cov
+```
 
 ## Ограничения
 
