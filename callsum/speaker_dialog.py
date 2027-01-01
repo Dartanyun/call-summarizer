@@ -55,7 +55,7 @@ class SpeakerDialog(QDialog):
 
         if suggestion and suggestion != current:
             row = QHBoxLayout()
-            hint = QLabel("Claude предполагает:")
+            hint = QLabel("Судя по разговору:")
             hint.setProperty("muted", True)
             row.addWidget(hint)
             sug = QPushButton(suggestion)

@@ -180,12 +180,18 @@ def group_speech(speech: list[dict]) -> list[tuple[int, int]]:
     return chunks
 
 
+def speech_chunks(audio: np.ndarray) -> list[tuple[int, int]]:
+    """Отрезки речи (начало и конец в отсчётах), разрезанные по паузам."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    return group_speech(get_speech_timestamps(audio, VadOptions(
+        max_speech_duration_s=MAX_CHUNK_SECONDS - 1, min_silence_duration_ms=500, speech_pad_ms=200)))
+
+
 def transcribe(audio: np.ndarray, on_status: Callable[[str, float | None], None],
                cancelled: Callable[[], bool], time_offset: float = 0.0,
                cpu_threads: int | None = None) -> list[dict]:
     """Распознаёт float32 PCM (16 кГц моно). При отмене — speakers.Cancelled."""
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
-
     if not cached():
         ensure_model(on_status, cancelled)
     threads = cpu_threads or max(1, (os.cpu_count() or 4) - 2)
@@ -195,8 +201,7 @@ def transcribe(audio: np.ndarray, on_status: Callable[[str, float | None], None]
     if cancelled():
         raise speakers.Cancelled()
     on_status("Распознавание речи…", 0.0)
-    chunks = group_speech(get_speech_timestamps(audio, VadOptions(
-        max_speech_duration_s=MAX_CHUNK_SECONDS - 1, min_silence_duration_ms=500, speech_pad_ms=200)))
+    chunks = speech_chunks(audio)
     words: list[dict] = []
     for start, end in chunks:
         if cancelled():

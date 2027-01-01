@@ -1,7 +1,7 @@
 """Языковая модель для саммари, вопросов по созвонам и итогов недели.
 
-Два варианта: Claude API (облако Anthropic) и локальная модель через Ollama — тогда текст
-созвона не покидает компьютер. Остальной код работает с ними одинаково.
+Claude API (облако Anthropic), другие облачные сервисы (cloud.py) или локальная модель через
+Ollama — тогда текст созвона не покидает компьютер. Остальной код работает с ними одинаково.
 """
 
 import json
@@ -11,17 +11,21 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from . import config, osdeps
+from . import cloud, config, osdeps
 
 BACKENDS = [
     ("claude", "Claude API (облако Anthropic)"),
+    *((p, cloud.PROVIDERS[p].title) for p in cloud.LLM_PROVIDERS),
     ("ollama", "Локальная модель (Ollama) — текст не уходит в интернет"),
 ]
 OLLAMA_URL = "http://localhost:11434"
 
 # если модель Claude откажется отвечать по соображениям безопасности,
-# API сам повторит запрос на подходящей запасной модели
-_FALLBACK = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+# API сам повторит запрос на подходящей запасной модели (у Haiku запасной нет)
+def _fallback(model: str) -> dict:
+    if "haiku" in model:
+        return {}
+    return {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
 
 
 class LLMError(RuntimeError):
@@ -39,31 +43,44 @@ Message = dict  # {"role": "user" | "assistant", "content": str | list[Block]}
 
 
 def backend(cfg: dict) -> str:
-    return cfg.get("llm_backend") or "claude"
+    name = cfg.get("llm_backend") or "claude"
+    return name if name in dict(BACKENDS) else "claude"
 
 
 def ready(cfg: dict) -> bool:
-    """Можно ли сейчас делать саммари: есть ключ Claude или выбрана локальная модель."""
-    if backend(cfg) == "ollama":
+    """Можно ли сейчас делать саммари: есть ключ и выбрана модель."""
+    name = backend(cfg)
+    if name == "ollama":
         return bool(cfg.get("ollama_model"))
+    if name in cloud.PROVIDERS:
+        return not cloud.missing(cfg, name)
     return bool(config.api_key(cfg))
 
 
 def not_ready_text(cfg: dict) -> str:
     """Чего не хватает — со строчной буквы, для середины фразы («Чтобы …, добавьте …»)."""
-    if backend(cfg) == "ollama":
+    name = backend(cfg)
+    if name == "ollama":
         return "выберите локальную модель Ollama в настройках"
+    if name in cloud.PROVIDERS:
+        return f"укажите {cloud.missing(cfg, name) or 'модель'} для «{cloud.PROVIDERS[name].name}» в настройках"
     return "добавьте API-ключ Anthropic"
 
 
 def who(cfg: dict) -> str:
     """Кто пишет текст — для подписей «… пишет саммари»."""
-    return "Локальная модель" if backend(cfg) == "ollama" else "Claude"
+    name = backend(cfg)
+    if name in cloud.PROVIDERS:
+        return "Модель" if name == cloud.CUSTOM else cloud.PROVIDERS[name].name
+    return "Локальная модель" if name == "ollama" else "Claude"
 
 
 def model_label(cfg: dict) -> str:
     if backend(cfg) == "ollama":
         return f"Ollama · {cfg.get('ollama_model', '')}"
+    if (name := backend(cfg)) in cloud.PROVIDERS:
+        model = cloud.model(cfg, name).rpartition("/")[2] if name == cloud.YANDEX else cloud.model(cfg, name)
+        return f"{cloud.PROVIDERS[name].name} · {model}"
     label = dict(config.CLAUDE_MODELS).get(cfg["claude_model"], cfg["claude_model"])
     return label.split(" — ")[0]
 
@@ -75,6 +92,8 @@ def complete_json(cfg: dict, system: str, blocks: list[Block], schema: dict, max
     """Ответ строго по JSON-схеме. None — модель отказалась или ответ не разобрался."""
     if backend(cfg) == "ollama":
         text = _ollama_chat(cfg, system, [{"role": "user", "content": blocks}], schema=schema, cancelled=cancelled)
+    elif backend(cfg) in cloud.PROVIDERS:
+        text = _cloud_json(cfg, system, blocks, schema, cancelled)
     else:
         text = _claude_json(cfg, system, blocks, schema, max_tokens, cancelled=cancelled, effort=effort)
     if text is None:
@@ -98,6 +117,8 @@ def stream(cfg: dict, system: str, messages: list[Message], on_text: Callable[[s
 
         _ollama_chat(cfg, system, messages, on_text=collect, cancelled=cancelled)
         return "".join(parts).strip(), False
+    if backend(cfg) in cloud.PROVIDERS:
+        return _cloud_stream(cfg, system, messages, on_text, cancelled)
     return _claude_stream(cfg, system, messages, on_text, cancelled, max_tokens)
 
 
@@ -161,7 +182,7 @@ def _claude_json(cfg: dict, system: str, blocks: list[Block], schema: dict, max_
         with client.beta.messages.stream(
             model=model,
             max_tokens=max_tokens,
-            **_FALLBACK,
+            **_fallback(model),
             thinking={"type": "adaptive"},
             output_config={"effort": effort or cfg["effort"], "format": {"type": "json_schema", "schema": schema}},
             system=system,
@@ -172,7 +193,7 @@ def _claude_json(cfg: dict, system: str, blocks: list[Block], schema: dict, max_
                     s.close()
                     raise LLMError("Отменено.")
             response = s.get_final_message()
-    if response.stop_reason in ("refusal", "max_tokens"):
+    if response.stop_reason in ("refusal", "max_tokens", "schema_enforcement_failed"):
         return None
     return next((b.text for b in response.content if b.type == "text"), None)
 
@@ -187,7 +208,7 @@ def _claude_stream(cfg: dict, system: str, messages: list[Message], on_text, can
         with client.beta.messages.stream(
             model=model,
             max_tokens=max_tokens,
-            **_FALLBACK,
+            **_fallback(model),
             thinking={"type": "adaptive"},
             output_config={"effort": cfg["effort"]},
             system=system,
@@ -207,6 +228,68 @@ def _claude_stream(cfg: dict, system: str, messages: list[Message], on_text, can
     if final.stop_reason == "refusal":
         raise LLMError("Модель отказалась обрабатывать этот текст.")
     return "".join(parts).strip(), final.stop_reason == "max_tokens"
+
+
+# ---------------- другие облачные сервисы ----------------
+
+def _cloud_chat(cfg: dict, system: str, messages: list[Message]) -> list[dict]:
+    return [{"role": "system", "content": system}] + [
+        {"role": m["role"], "content": _flatten(m["content"])} for m in messages]
+
+
+def _cloud_stream(cfg: dict, system: str, messages: list[Message], on_text, cancelled) -> tuple[str, bool]:
+    name = backend(cfg)
+    if what := cloud.missing(cfg, name):
+        raise LLMError(f"{cloud.PROVIDERS[name].name}: укажите {what} в «Настройках» → «Саммари».")
+    parts: list[str] = []
+    think = cloud.ThinkFilter()
+    reason = ""
+
+    def put(text: str):
+        if text:
+            parts.append(text)
+            on_text(text)
+
+    try:
+        for text, stop in cloud.chat(cfg, name, _cloud_chat(cfg, system, messages), cancelled):
+            put(think.feed(text))
+            reason = stop or reason
+    except cloud.CloudError as e:
+        raise LLMError(str(e)) from e
+    put(think.flush())
+    result = "".join(parts).strip()
+    if reason == "content_filter":
+        raise LLMError("Модель отказалась обрабатывать этот текст.")
+    if not result:
+        raise LLMError(f"{cloud.PROVIDERS[name].name}: модель вернула пустой ответ. Попробуйте другую модель.")
+    return result, reason == "length"
+
+
+def _cloud_json(cfg: dict, system: str, blocks: list[Block], schema: dict, cancelled) -> str | None:
+    """Ответ по схеме. Строгую схему умеют не все модели — тогда просим просто JSON, а потом и без этого."""
+    name = backend(cfg)
+    if what := cloud.missing(cfg, name):
+        raise LLMError(f"{cloud.PROVIDERS[name].name}: укажите {what} в «Настройках» → «Саммари».")
+    ask = Block("Ответь только объектом JSON, без пояснений, строго по этой JSON-схеме:\n"
+                + json.dumps(schema, ensure_ascii=False))
+    chat = _cloud_chat(cfg, system, [{"role": "user", "content": [*blocks, ask]}])
+    formats = [
+        {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema}},
+        {"type": "json_object"},
+        None,
+    ]
+    for fmt in formats:
+        try:
+            pieces = list(cloud.chat(cfg, name, chat, cancelled, response_format=fmt))
+            break
+        except cloud.CloudError as e:
+            if e.status not in (400, 422) or fmt is None:
+                raise LLMError(str(e)) from e
+    if pieces and pieces[-1][1] in ("length", "content_filter"):
+        return None
+    text = "".join(p[0] for p in pieces).rpartition("</think>")[2]
+    start, end = text.find("{"), text.rfind("}")
+    return text[start:end + 1] if 0 <= start < end else None
 
 
 # ---------------- Ollama ----------------

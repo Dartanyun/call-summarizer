@@ -1,28 +1,35 @@
-"""Распознавание речи: локально (faster-whisper или GigaAM) либо в облаке (Groq / OpenAI Whisper API)."""
+"""Распознавание речи: локально (faster-whisper или GigaAM) либо в облаке (Groq, OpenAI, Deepgram, Mistral…)."""
 
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
-from . import gigaam, osdeps, speakers
+from . import cloud, gigaam, osdeps, speakers
 
 SAMPLE_RATE = 16000
 CLOUD_CHUNK_SECONDS = 900  # 15 минут в Opus 32k ≈ 3.6 МБ — с большим запасом ниже лимита 25 МБ
 
-GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-GROQ_STT_MODEL = "whisper-large-v3-turbo"
-OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
-OPENAI_STT_MODEL = "whisper-1"
+CLOUD_STT = {  # сервис: (адрес, модель по умолчанию)
+    "groq": ("https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3-turbo"),
+    # whisper-1 с таймкодами слов OpenAI отключает 26.02.2027, у замены таймкодов нет — см. _cloud_phrases
+    "openai": ("https://api.openai.com/v1/audio/transcriptions", "gpt-transcribe"),
+    "deepgram": ("https://api.deepgram.com/v1/listen", "nova-3"),
+    "mistral": ("https://api.mistral.ai/v1/audio/transcriptions", "voxtral-mini-latest"),
+    "custom": ("", "whisper-1"),
+}
+CLOUD_PARALLEL = 4  # запросов одновременно, когда запись отправляется по фразам
+CLOUD_RETRIES = 4
 
 _model = None
 _model_key = None
 _model_lock = threading.Lock()
-device_used = ""  # где работает модель: "cpu", "cuda", "groq" или "cloud"
+device_used = ""  # где работает модель: "cpu", "cuda" или имя облачного сервиса
 
 
 class Cancelled(Exception):
@@ -164,43 +171,138 @@ def _encode_ogg_bytes(audio: np.ndarray, cancelled: Callable[[], bool] = lambda:
 
 
 def cloud_stt_endpoint(cfg: dict) -> tuple[str, str, str]:
-    """Возвращает (url, model, api_key) для выбранного облачного STT."""
-    backend = (cfg.get("stt_backend") or "local").strip()
-    key = (cfg.get("stt_api_key") or "").strip()
-    if backend == "groq":
-        url = (cfg.get("stt_url") or GROQ_STT_URL).strip()
-        model = (cfg.get("stt_model") or GROQ_STT_MODEL).strip()
-        key = key or os.environ.get("GROQ_API_KEY", "")
-    else:
-        url = (cfg.get("stt_url") or OPENAI_STT_URL).strip()
-        model = (cfg.get("stt_model") or OPENAI_STT_MODEL).strip()
-        key = key or os.environ.get("OPENAI_API_KEY", "")
-    return url, model, key
+    """Возвращает (url, model, api_key) для выбранного облачного сервиса."""
+    backend = cfg.get("stt_backend") or "local"
+    url, model = CLOUD_STT.get(backend, ("", ""))
+    if backend == "custom":
+        url = (cfg.get("stt_url") or "").strip().rstrip("/")
+        if url and not url.endswith("/audio/transcriptions"):
+            url += "/audio/transcriptions"
+    model = ((cfg.get("stt_models") or {}).get(backend) or "").strip() or model
+    return url, model, cloud.key(cfg, "stt_custom" if backend == "custom" else backend)
 
 
-def check_cloud_stt(cfg: dict) -> str:
-    """Проверяет ключ и доступность облачного STT (пробный запрос 1 с тишины)."""
+def _cloud_ready(cfg: dict) -> None:
+    url, _model_name, key = cloud_stt_endpoint(cfg)
+    if not url.startswith(("http://", "https://")):
+        raise RuntimeError("Укажите адрес сервиса распознавания целиком, с https:// («Настройки» → «Распознавание»).")
+    if not key and cfg.get("stt_backend") != "custom":
+        raise RuntimeError("Не задан API-ключ для облачного распознавания речи («Настройки» → «Распознавание»).")
+
+
+def _stt_name(cfg: dict) -> str:
+    return cloud.PROVIDERS[cfg["stt_backend"]].name
+
+
+def _by_phrase(model: str) -> bool:
+    """Модели OpenAI новее Whisper возвращают только текст, без таймкодов."""
+    return model.startswith("gpt-")
+
+
+def _stt_request(client, cfg: dict, ogg: bytes, language: str, vocabulary: list[str],
+                 cancelled: Callable[[], bool] = lambda: False) -> dict:
+    """Один запрос на распознавание. При перегрузке и превышении лимита повторяет сам."""
     import httpx2
 
     url, model, key = cloud_stt_endpoint(cfg)
-    if not key:
-        raise RuntimeError("Укажите API-ключ.")
-    ogg = _encode_ogg_bytes(np.zeros(SAMPLE_RATE, dtype=np.float32))
-    try:
-        with httpx2.Client(timeout=20) as client:
-            r = client.post(
-                url,
-                headers={"Authorization": f"Bearer {key}"},
-                data={"model": model, "response_format": "json"},
-                files={"file": ("check.ogg", ogg, "audio/ogg")},
-            )
-    except httpx2.HTTPError as e:
-        raise RuntimeError(f"Нет соединения: {e}") from e
-    if r.status_code == 401:
-        raise RuntimeError("API-ключ не подошёл (401).")
+    backend = cfg["stt_backend"]
+    headers = {"Authorization": f"{'Token' if backend == 'deepgram' else 'Bearer'} {key}"} if key else {}
+    if backend == "deepgram":
+        params: dict = {"model": model, "language": language or "multi", "smart_format": "true",
+                        "keyterm": vocabulary[:50]}
+        kwargs: dict = {"params": params, "content": ogg}
+        headers["Content-Type"] = "audio/ogg"
+    else:
+        data: dict = {"model": model}
+        if backend == "mistral":
+            data["timestamp_granularities"] = ["segment"]  # вместе с языком не принимает — определяет его сам
+        elif model == "gpt-transcribe":
+            data["response_format"] = "json"
+            if language:
+                data["languages[]"] = [language]
+            if vocabulary:
+                data["keywords[]"] = vocabulary[:50]
+        else:
+            if _by_phrase(model):
+                data["response_format"] = "json"
+            else:
+                data |= {"response_format": "verbose_json", "timestamp_granularities[]": ["word"]}
+            if language:
+                data["language"] = language
+            if vocabulary:
+                data["prompt"] = ", ".join(vocabulary)[:300]
+        kwargs = {"data": data, "files": {"file": ("audio.ogg", ogg, "audio/ogg")}}
+    for attempt in range(CLOUD_RETRIES + 1):
+        if cancelled():
+            raise Cancelled()
+        try:
+            r = client.post(url, headers=headers, **kwargs)
+        except (httpx2.HTTPError, httpx2.InvalidURL) as e:
+            raise cloud.connection_error(_stt_name(cfg), e) from e
+        if r.status_code not in (429, 500, 502, 503, 504) or attempt == CLOUD_RETRIES:
+            break
+        try:
+            wait = float(r.headers.get("retry-after") or 2 ** attempt)
+        except ValueError:
+            wait = 2 ** attempt
+        until = time.monotonic() + min(max(wait, 0.5), 60)
+        while time.monotonic() < until:
+            if cancelled():
+                raise Cancelled()
+            time.sleep(0.1)
     if r.status_code >= 400:
-        raise RuntimeError(f"Ошибка {r.status_code}: {r.text[:240]}")
-    return f"Подключение работает ({model})."
+        raise cloud.http_error(_stt_name(cfg), r.status_code, r.text)
+    try:
+        payload = r.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        raise cloud.CloudError(f"{_stt_name(cfg)}: непонятный ответ сервиса. Проверьте адрес API.")
+    return payload
+
+
+def check_cloud_stt(cfg: dict) -> str:
+    """Проверяет ключ и модель: настоящий запрос с секундой тишины."""
+    import httpx2
+
+    _cloud_ready(cfg)
+    ogg = _encode_ogg_bytes(np.zeros(SAMPLE_RATE, dtype=np.float32))
+    with httpx2.Client(timeout=30) as client:
+        _stt_request(client, cfg, ogg, "", [])
+    return f"Подключение работает ({cloud_stt_endpoint(cfg)[1]})."
+
+
+def _spread(text: str, start: float, end: float) -> list[dict]:
+    """Делит фразу на слова, раскладывая время по длине слов: точных таймкодов сервис не дал."""
+    parts = text.split()
+    total = sum(len(p) + 1 for p in parts)
+    words, done = [], 0
+    for p in parts:
+        s = start + (end - start) * done / total
+        done += len(p) + 1
+        e = start + (end - start) * done / total
+        words.append({"s": round(s, 2), "e": round(max(e, s + 0.05), 2), "w": " " + p})
+    return words
+
+
+def _payload_words(payload: dict, t0: float) -> list[dict]:
+    """Слова с таймкодами из ответа: формат Deepgram, слова Whisper или фразы целиком."""
+    found = payload.get("words") or []
+    if channels := (payload.get("results") or {}).get("channels"):
+        alternatives = channels[0].get("alternatives") or [{}]
+        found = [w | {"word": w.get("punctuated_word") or w.get("word")} for w in alternatives[0].get("words") or []]
+    words: list[dict] = []
+    for w in found:
+        if text := str(w.get("word") or "").strip():
+            s = t0 + float(w.get("start") or 0.0)
+            e = t0 + float(w.get("end") or 0.0)
+            words.append({"s": round(s, 2), "e": round(max(e, s + 0.05), 2), "w": " " + text})
+    if not words:
+        for seg in payload.get("segments") or []:
+            s = float(seg.get("start") or 0.0)
+            e = max(float(seg.get("end") or 0.0), s + 0.1)
+            words += _spread(str(seg.get("text") or ""), t0 + s, t0 + e)
+    return words
 
 
 def _transcribe_cloud(
@@ -215,75 +317,61 @@ def _transcribe_cloud(
     global device_used
     import httpx2
 
-    url, model, key = cloud_stt_endpoint(cfg)
-    if not key:
-        raise RuntimeError("Не задан API-ключ для облачного распознавания речи (Настройки → Распознавание).")
-    backend = cfg.get("stt_backend") or "openai"
-    device_used = "groq" if backend == "groq" else "cloud"
+    _cloud_ready(cfg)
+    device_used = cfg["stt_backend"]
+    if _by_phrase(cloud_stt_endpoint(cfg)[1]):
+        return _cloud_phrases(audio, cfg, language, on_status, cancelled, vocabulary, time_offset)
 
     chunk_samples = CLOUD_CHUNK_SECONDS * SAMPLE_RATE
     total_samples = max(1, audio.size)
-    prompt = ", ".join(vocabulary)[:300]
     words: list[dict] = []
-
-    with httpx2.Client(timeout=180) as client:
+    with httpx2.Client(timeout=300) as client:
         for offset in range(0, audio.size, chunk_samples):
             if cancelled():
                 raise Cancelled()
             piece = audio[offset:offset + chunk_samples]
             if piece.size < SAMPLE_RATE // 2:
                 continue
-            chunk_t0 = time_offset + offset / SAMPLE_RATE
             on_status("Облачное распознавание речи…", min(0.95, offset / total_samples))
-            ogg = _encode_ogg_bytes(piece, cancelled=cancelled)
-            if cancelled():
-                raise Cancelled()
-            data: list[tuple[str, str]] = [
-                ("model", model),
-                ("response_format", "verbose_json"),
-                ("timestamp_granularities[]", "word"),
-            ]
-            if language:
-                data.append(("language", language))
-            if prompt:
-                data.append(("prompt", prompt))
-            try:
-                r = client.post(
-                    url,
-                    headers={"Authorization": f"Bearer {key}"},
-                    data=data,
-                    files={"file": ("audio.ogg", ogg, "audio/ogg")},
-                )
-            except httpx2.HTTPError as e:
-                if cancelled():
-                    raise Cancelled() from e
-                raise RuntimeError(f"Ошибка облачного распознавания: {e}") from e
-            if r.status_code == 401:
-                raise RuntimeError("API-ключ облачного распознавания не подошёл (401).")
-            if r.status_code >= 400:
-                raise RuntimeError(f"Облачное распознавание вернуло ошибку {r.status_code}: {r.text[:300]}")
-            payload = r.json()
-            if payload.get("words"):
-                for w in payload["words"]:
-                    text = str(w.get("word") or "")
-                    if not text.strip():
-                        continue
-                    s = chunk_t0 + float(w.get("start") or 0.0)
-                    e = chunk_t0 + float(w.get("end") or s + 0.05)
-                    words.append({
-                        "s": round(s, 2),
-                        "e": round(max(e, s + 0.05), 2),
-                        "w": text if text.startswith(" ") else " " + text,
-                    })
-            elif payload.get("segments"):
-                for seg in payload["segments"]:
-                    text = str(seg.get("text") or "").strip()
-                    if not text:
-                        continue
-                    s = chunk_t0 + float(seg.get("start") or 0.0)
-                    e = chunk_t0 + float(seg.get("end") or s + 0.1)
-                    words.append({"s": round(s, 2), "e": round(max(e, s + 0.05), 2), "w": " " + text})
+            payload = _stt_request(client, cfg, _encode_ogg_bytes(piece, cancelled=cancelled),
+                                   language, vocabulary, cancelled)
+            found = _payload_words(payload, time_offset + offset / SAMPLE_RATE)
+            if not found and str(payload.get("text") or "").strip():
+                # сервис вернул текст без таймкодов — отправляем то же по фразам
+                return _cloud_phrases(audio, cfg, language, on_status, cancelled, vocabulary, time_offset)
+            words += found
             on_status("Облачное распознавание речи…", min(1.0, (offset + piece.size) / total_samples))
+    return words
+
+
+def _cloud_phrases(audio: np.ndarray, cfg: dict, language: str, on_status: Callable[[str, float | None], None],
+                   cancelled: Callable[[], bool], vocabulary: list[str], time_offset: float) -> list[dict]:
+    """Для моделей без таймкодов: режем запись по паузам, и время фразы известно из нарезки."""
+    import httpx2
+
+    on_status("Облачное распознавание речи…", 0.0)
+    chunks = gigaam.speech_chunks(audio)
+    words: list[dict] = []
+    stop = threading.Event()
+
+    def halted() -> bool:
+        return stop.is_set() or cancelled()
+
+    with httpx2.Client(timeout=120) as client, ThreadPoolExecutor(max_workers=CLOUD_PARALLEL) as pool:
+        def work(chunk: tuple[int, int]) -> list[dict]:
+            if halted():
+                raise Cancelled()
+            piece = audio[chunk[0]:chunk[1]]
+            payload = _stt_request(client, cfg, _encode_ogg_bytes(piece, cancelled=halted), language, vocabulary, halted)
+            return _spread(str(payload.get("text") or ""), time_offset + chunk[0] / SAMPLE_RATE,
+                           time_offset + chunk[1] / SAMPLE_RATE)
+
+        try:
+            for (_start, end), found in zip(chunks, pool.map(work, chunks), strict=True):
+                words += found
+                on_status("Облачное распознавание речи…", min(1.0, end / audio.size))
+        finally:
+            stop.set()  # ошибка или отмена: остальные запросы не начинаем
     return words
 
 

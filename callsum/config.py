@@ -23,9 +23,12 @@ CALLS_DIR = DATA_DIR / "calls"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 CLAUDE_MODELS = [
-    ("claude-opus-5-5", "Claude Opus 5.5 — лучшее качество"),
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5 — быстрее и дешевле"),
-    ("claude-haiku-5-5", "Claude Haiku 5.5 — самый дешёвый"),
+    ("claude-opus-5-6", "Claude Opus 5.6 — лучший выбор"),
+    ("claude-fable-5-2", "Claude Fable 5.2 — самая сильная, вдвое дороже Opus"),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6 — быстрее и дешевле"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5 — самая дешёвая"),
+    ("claude-opus-5-5", "Claude Opus 5.5 — прошлая версия"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5 — прошлая версия"),
 ]
 
 EFFORTS = [
@@ -68,8 +71,11 @@ WHISPER_DEVICES = [
 
 STT_BACKENDS = [
     ("local", "Локально (на этом компьютере)"),
-    ("groq", "Облако · Groq (whisper-large-v3-turbo — за секунды)"),
-    ("openai", "Облако · OpenAI / совместимый API"),
+    ("groq", "Облако · Groq (Whisper — за секунды)"),
+    ("openai", "Облако · OpenAI"),
+    ("deepgram", "Облако · Deepgram"),
+    ("mistral", "Облако · Mistral (Voxtral)"),
+    ("custom", "Облако · другой OpenAI-совместимый сервис"),
 ]
 
 AUTO_RECORD_MIN = [
@@ -172,14 +178,13 @@ DEFAULT_PROMPT = """\
 
 DEFAULTS = {
     "api_key": "",
-    "claude_model": "claude-opus-5-5",
+    "claude_model": "claude-opus-5-6",
     "effort": "medium",
     "whisper_model": "large-v3-turbo",
     "language": "ru",
-    "stt_backend": "local",    # local | groq | openai
-    "stt_api_key": "",
-    "stt_url": "",             # для openai-совместимого STT API
-    "stt_model": "",           # переопределить модель облачного STT
+    "stt_backend": "local",    # см. STT_BACKENDS
+    "stt_url": "",             # адрес своего сервиса (stt_backend = custom)
+    "stt_models": {},          # {сервис: модель}, если нужна не та, что по умолчанию
     "live_transcribe": False,  # распознавать кусками в фоне прямо во время записи
     "mic_source": "",       # "" — микрофон по умолчанию
     "system_source": "",    # "" — монитор устройства вывода по умолчанию
@@ -202,7 +207,11 @@ DEFAULTS = {
     # хранение
     "audio_retention_days": 0,  # 0 — хранить аудио всегда
     # саммари
-    "llm_backend": "claude",   # claude | ollama
+    "llm_backend": "claude",   # claude | ollama | сервис из cloud.LLM_PROVIDERS
+    "cloud_keys": {},          # {сервис: ключ} — общие для саммари и распознавания
+    "cloud_models": {},        # {сервис: модель для саммари}
+    "llm_url": "",             # адрес своего сервиса (llm_backend = custom)
+    "yandex_folder": "",       # идентификатор каталога Yandex Cloud
     "ollama_url": "",          # "" — http://localhost:11434
     "ollama_model": "",
     "summary_template": "auto",  # auto | general | standup | … | custom (см. templates.py)
@@ -233,7 +242,29 @@ def load() -> dict:
         cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         pass
+    for name in ("cloud_keys", "cloud_models", "stt_models"):
+        cfg[name] = dict(cfg[name]) if isinstance(cfg.get(name), dict) else {}  # не общий словарь из DEFAULTS
+    _migrate_stt(cfg)
     return cfg
+
+
+def _migrate_stt(cfg: dict) -> None:
+    """До 1.8 ключ и модель облачного распознавания были одни на все сервисы."""
+    if "stt_api_key" not in cfg:
+        return
+    key, model = cfg.pop("stt_api_key") or "", cfg.pop("stt_model", "") or ""
+    backend = cfg.get("stt_backend")
+    if backend in ("groq", "openai") and cfg.get("stt_url"):
+        # адрес меняли у Groq и OpenAI — теперь для этого отдельный пункт; модель была по умолчанию у сервиса
+        model = model or ("whisper-large-v3-turbo" if backend == "groq" else "whisper-1")
+        cfg["stt_backend"] = backend = "custom"
+    if backend in (None, "", "local"):
+        # облако сейчас выключено: чей это ключ, видно только по его началу
+        backend = "groq" if key.startswith("gsk_") else "openai"
+    if key:
+        cfg["cloud_keys"].setdefault("stt_custom" if backend == "custom" else backend, key)
+    if model and (backend, model) != ("openai", "whisper-1"):  # её OpenAI отключает 26.02.2027
+        cfg["stt_models"].setdefault(backend, model)
 
 
 def save(cfg: dict) -> None:

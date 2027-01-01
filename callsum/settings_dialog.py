@@ -6,11 +6,11 @@ import threading
 from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
+    QCompleter, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from . import __version__, audio, callwatch, config, llm, osdeps, templates, theme, voices
+from . import __version__, audio, callwatch, cloud, config, llm, osdeps, templates, theme, voices
 from .widgets import fix_row_heights
 
 
@@ -71,6 +71,8 @@ PAGES = [("settings", "Общие"), ("sparkles", "Саммари"), ("text", "�
 
 
 class SettingsDialog(QDialog):
+    models_ready = Signal(str, list)
+
     def __init__(self, cfg: dict, parent=None, page: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Настройки")
@@ -81,6 +83,12 @@ class SettingsDialog(QDialog):
         self._parent = parent
         self.bg = _Background(self)
         self.bg.done.connect(_Background.show)
+        # ключи и модели облачных сервисов: поля показывают только выбранный сервис, остальные помним здесь
+        self._cloud_keys = dict(cfg.get("cloud_keys") or {})
+        self._cloud_models = dict(cfg.get("cloud_models") or {})
+        self._stt_models = dict(cfg.get("stt_models") or {})
+        self._cloud_lists: dict[str, list[str]] = {}
+        self.models_ready.connect(self._show_cloud_models)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 14)
@@ -234,7 +242,7 @@ class SettingsDialog(QDialog):
         self.backend.currentIndexChanged.connect(self._on_backend)
         f.addRow("Модель:", self.backend)
         f.addRow(_hint("Эта же модель отвечает на вопросы по созвонам и собирает итоги недели. "
-                       "Звук не отправляется никуда — только текст транскрипта, и только если выбран Claude."))
+                       "Облачному сервису уходит только текст транскрипта, без звука; с локальной моделью — ничего."))
         layout.addWidget(g)
 
         self.claude_box = g = QGroupBox("Claude API")
@@ -247,6 +255,40 @@ class SettingsDialog(QDialog):
         f.addRow("Модель Claude:", self.claude_model)
         self.effort = _combo(config.EFFORTS, cfg["effort"])
         f.addRow("Глубина анализа:", self.effort)
+        layout.addWidget(g)
+
+        self.cloud_box = g = QGroupBox("Облачный сервис")
+        self.cloud_form = f = QFormLayout(g)
+        self.cloud_url = QLineEdit(cfg.get("llm_url", ""))
+        self.cloud_url.setPlaceholderText("https://…/v1 или http://localhost:1234/v1")
+        f.addRow("Адрес API:", self.cloud_url)
+        self.cloud_key = _secret("", "")
+        self.cloud_key.textEdited.connect(lambda text: self._set_cloud_key(self.backend.currentData(), text))
+        f.addRow("API-ключ:", self.cloud_key)
+        self.yandex_folder = QLineEdit(cfg.get("yandex_folder", ""))
+        self.yandex_folder.setPlaceholderText("b1g…")
+        f.addRow("Идентификатор каталога:", self.yandex_folder)
+        row = QHBoxLayout()
+        self.cloud_model = QComboBox()
+        self.cloud_model.setEditable(True)
+        self.cloud_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.cloud_model.setMinimumWidth(260)
+        self.cloud_model.lineEdit().setPlaceholderText("выберите из списка или впишите")
+        self.cloud_model.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self.cloud_model.completer().setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.cloud_model.currentTextChanged.connect(self._cloud_model_changed)
+        row.addWidget(self.cloud_model, 1)
+        self.cloud_load = QPushButton("Загрузить список")
+        self.cloud_load.clicked.connect(self._load_cloud_models)
+        row.addWidget(self.cloud_load)
+        f.addRow("Модель:", row)
+        row = QHBoxLayout()
+        self.cloud_status = _hint("", links=True)
+        row.addWidget(self.cloud_status, 1)
+        self.cloud_check = QPushButton("Проверить")
+        self.cloud_check.clicked.connect(self._check_cloud)
+        row.addWidget(self.cloud_check, 0, Qt.AlignmentFlag.AlignTop)
+        f.addRow(row)
         layout.addWidget(g)
 
         self.ollama_box = g = QGroupBox("Локальная модель (Ollama)")
@@ -339,25 +381,24 @@ class SettingsDialog(QDialog):
         self._on_model()
         layout.addWidget(g)
 
-        self.stt_cloud_box = g = QGroupBox("Облачное распознавание («турбо-режим» — за секунды)")
-        f = QFormLayout(g)
-        self.stt_api_key = _secret(cfg.get("stt_api_key", ""), "gsk_… (Groq) или sk-… (OpenAI)")
-        f.addRow("API-ключ:", self.stt_api_key)
-        self.stt_model = QLineEdit(cfg.get("stt_model", ""))
-        self.stt_model.setPlaceholderText("по умолчанию: whisper-large-v3-turbo (Groq) или whisper-1 (OpenAI)")
-        f.addRow("Модель:", self.stt_model)
+        self.stt_cloud_box = g = QGroupBox("Облачное распознавание (звук отправляется сервису)")
+        self.stt_form = f = QFormLayout(g)
         self.stt_url = QLineEdit(cfg.get("stt_url", ""))
-        self.stt_url.setPlaceholderText("по умолчанию — официальный адрес Groq / OpenAI")
-        f.addRow("Свой адрес API:", self.stt_url)
+        self.stt_url.setPlaceholderText("https://…/v1")
+        f.addRow("Адрес API:", self.stt_url)
+        self.stt_api_key = _secret("", "")
+        self.stt_api_key.textEdited.connect(lambda text: self._set_cloud_key(self._stt_key_name(), text))
+        f.addRow("API-ключ:", self.stt_api_key)
+        self.stt_model = QLineEdit()
+        self.stt_model.textEdited.connect(
+            lambda text: self._stt_models.__setitem__(self.stt_backend.currentData(), text.strip()))
+        f.addRow("Модель:", self.stt_model)
         row = QHBoxLayout()
-        self.stt_status = _hint('Часовой созвон распознаётся за ~15 секунд. Ключ Groq можно получить на '
-                                '<a href="https://console.groq.com/keys">console.groq.com</a>. '
-                                "Внимание: в этом режиме аудио отправляется на сервер выбранного провайдера.",
-                                links=True)
+        self.stt_status = _hint("", links=True)
         row.addWidget(self.stt_status, 1)
-        b = QPushButton("Проверить")
-        b.clicked.connect(self._check_cloud_stt)
-        row.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        self.stt_check = QPushButton("Проверить")
+        self.stt_check.clicked.connect(self._check_cloud_stt)
+        row.addWidget(self.stt_check, 0, Qt.AlignmentFlag.AlignTop)
         f.addRow(row)
         layout.addWidget(g)
 
@@ -606,16 +647,118 @@ class SettingsDialog(QDialog):
     # ---------------- поведение ----------------
 
     def _on_backend(self):
-        ollama = self.backend.currentData() == "ollama"
-        self.claude_box.setVisible(not ollama)
+        name = self.backend.currentData()
+        ollama = name == "ollama"
+        self.claude_box.setVisible(name == "claude")
         self.ollama_box.setVisible(ollama)
+        self.cloud_box.setVisible(name in cloud.PROVIDERS)
+        if name in cloud.PROVIDERS:
+            self._show_cloud_provider(cloud.PROVIDERS[name])
         if ollama and self.ollama_model.count() <= 1:
             self._refresh_ollama()
 
     def _on_stt_backend(self):
-        local = self.stt_backend.currentData() == "local"
+        name = self.stt_backend.currentData()
+        local = name not in cloud.PROVIDERS
         self.stt_local_box.setVisible(local)
         self.stt_cloud_box.setVisible(not local)
+        if local:
+            return
+        from . import transcribe
+
+        provider = cloud.PROVIDERS[name]
+        self.stt_form.setRowVisible(self.stt_url, name == cloud.CUSTOM)
+        self.stt_api_key.setText(self._cloud_keys.get(self._stt_key_name(), ""))
+        self.stt_api_key.setPlaceholderText(self._key_hint(provider))
+        self.stt_model.setText(self._stt_models.get(name, ""))
+        self.stt_model.setPlaceholderText(f"по умолчанию: {transcribe.CLOUD_STT[name][1]}")
+        about = {
+            "groq": "Whisper, час созвона — за считаные секунды.",
+            "openai": "Запись отправляется по фразам: время слов внутри фразы приблизительное.",
+            "deepgram": "Учитывает словарь и возвращает точное время каждого слова.",
+            "mistral": "Определяет язык сам; словарь при распознавании не учитывает.",
+            cloud.CUSTOM: "Подойдёт любой сервер с запросом /audio/transcriptions, как у OpenAI.",
+        }[name]
+        self.stt_status.setText(" ".join(filter(None, [about, self._key_link(provider)])))
+
+    # ---------------- облачные сервисы ----------------
+
+    def _stt_key_name(self) -> str:
+        name = self.stt_backend.currentData()
+        return "stt_custom" if name == cloud.CUSTOM else name
+
+    def _set_cloud_key(self, name: str, text: str):
+        """Ключ сервиса общий для саммари и распознавания — держим оба поля одинаковыми."""
+        self._cloud_keys[name] = text.strip()
+        for field, shown in ((self.cloud_key, self.backend.currentData()), (self.stt_api_key, self._stt_key_name())):
+            if shown == name and field.text() != text:
+                field.setText(text)
+
+    @staticmethod
+    def _key_hint(provider: cloud.Provider) -> str:
+        return provider.key_hint + (f" (или переменная окружения {provider.env})" if provider.env else "")
+
+    @staticmethod
+    def _key_link(provider: cloud.Provider) -> str:
+        if not provider.keys_page:
+            return ""
+        page = provider.keys_page
+        return f'Ключ можно получить на <a href="{page}">{page.removeprefix("https://").rstrip("/")}</a>.'
+
+    def _show_cloud_provider(self, provider: cloud.Provider):
+        self.cloud_box.setTitle(provider.title)
+        self.cloud_form.setRowVisible(self.cloud_url, provider.id == cloud.CUSTOM)
+        self.cloud_form.setRowVisible(self.yandex_folder, provider.id == cloud.YANDEX)
+        self.cloud_key.setText(self._cloud_keys.get(provider.id, ""))
+        self.cloud_key.setPlaceholderText(self._key_hint(provider))
+        self._fill_cloud_models(provider.id)
+        if provider.id == cloud.CUSTOM:
+            self.cloud_status.setText("Подойдёт любой сервер с OpenAI-совместимым API: облачный шлюз, "
+                                      "LM Studio, vLLM, llama.cpp.")
+        else:
+            self.cloud_status.setText(self._key_link(provider) + " Вставьте ключ и нажмите «Загрузить список».")
+
+    def _fill_cloud_models(self, name: str):
+        current = self._cloud_models.get(name, "")
+        self.cloud_model.blockSignals(True)
+        self.cloud_model.clear()
+        self.cloud_model.addItems(self._cloud_lists.get(name, []))
+        self.cloud_model.setCurrentIndex(self.cloud_model.findText(current) if current else -1)
+        self.cloud_model.setEditText(current)
+        self.cloud_model.blockSignals(False)
+
+    def _cloud_model_changed(self, text: str):
+        if (name := self.backend.currentData()) in cloud.PROVIDERS:
+            self._cloud_models[name] = text.strip()
+
+    def _cloud_config(self) -> dict:
+        return {
+            "cloud_keys": dict(self._cloud_keys),
+            "cloud_models": dict(self._cloud_models),
+            "llm_url": self.cloud_url.text().strip(),
+            "yandex_folder": self.yandex_folder.text().strip(),
+        }
+
+    def _load_cloud_models(self):
+        name, cfg = self.backend.currentData(), self._cloud_config()
+
+        def work() -> str:
+            models = cloud.list_models(cfg, name)
+            if not models:
+                return "Сервис не вернул ни одной модели — впишите название сами."
+            self.models_ready.emit(name, models)
+            return f"Найдено моделей: {len(models)}. Выберите в списке или начните вводить название."
+
+        self.bg.run(self.cloud_status, work, "Загружаю список…", self.cloud_load)
+
+    def _show_cloud_models(self, name: str, models: list):
+        self._cloud_lists[name] = models
+        if self.backend.currentData() == name:
+            self._fill_cloud_models(name)
+
+    def _check_cloud(self):
+        name, cfg = self.backend.currentData(), self._cloud_config()
+        self.bg.run(self.cloud_status, lambda: cloud.check(cfg, name), button=self.cloud_check)
 
     def _on_model(self):
         from . import gigaam
@@ -632,11 +775,11 @@ class SettingsDialog(QDialog):
 
         cfg = {
             "stt_backend": self.stt_backend.currentData(),
-            "stt_api_key": self.stt_api_key.text().strip(),
-            "stt_model": self.stt_model.text().strip(),
+            "cloud_keys": dict(self._cloud_keys),
+            "stt_models": dict(self._stt_models),
             "stt_url": self.stt_url.text().strip(),
         }
-        self.bg.run(self.stt_status, lambda: transcribe.check_cloud_stt(cfg))
+        self.bg.run(self.stt_status, lambda: transcribe.check_cloud_stt(cfg), button=self.stt_check)
 
     def _copy_mcp_config(self, cmd: list[str]):
         import json
@@ -761,6 +904,10 @@ class SettingsDialog(QDialog):
             api_key=self.api_key.text().strip(),
             claude_model=self.claude_model.currentData(),
             effort=self.effort.currentData(),
+            cloud_keys={k: v for k, v in self._cloud_keys.items() if v},
+            cloud_models={k: v for k, v in self._cloud_models.items() if v},
+            llm_url=self.cloud_url.text().strip(),
+            yandex_folder=self.yandex_folder.text().strip(),
             ollama_url=self.ollama_url.text().strip(),
             ollama_model=self.ollama_model.currentText().strip(),
             summary_template=self.template.currentData(),
@@ -768,8 +915,7 @@ class SettingsDialog(QDialog):
             summary_context_prev=self.summary_context_prev.isChecked(),
             digest_schedule=self.digest.currentData(),
             stt_backend=self.stt_backend.currentData(),
-            stt_api_key=self.stt_api_key.text().strip(),
-            stt_model=self.stt_model.text().strip(),
+            stt_models={k: v for k, v in self._stt_models.items() if v},
             stt_url=self.stt_url.text().strip(),
             live_transcribe=self.live_transcribe.isChecked(),
             whisper_model=self.whisper_model.currentData(),
