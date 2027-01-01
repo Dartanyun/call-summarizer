@@ -31,6 +31,8 @@ dependencies = [
 # Распознавание на видеокарте NVIDIA в Windows: в ctranslate2 вшит только cuDNN, а cuBLAS 12
 # (~550 МБ) он ищет в системе. Без CUDA Toolkit ставим его так: pip install "call-summarizer[cuda]"
 cuda = ["nvidia-cublas-cu12>=12.4,<13; sys_platform == 'win32'"]
+# Тесты: pip install -e ".[test]" && python -m pytest --cov
+test = ["pytest>=8", "pytest-cov>=5"]
 
 [project.gui-scripts]
 call-summarizer = "callsum.__main__:main"
@@ -51,3 +53,14 @@ line-length = 120
 [tool.ruff.lint]
 # только настоящие ошибки: неопределённые имена, синтаксис, типичные ловушки
 select = ["F", "E9", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]  # windows_*.py там же — отдельные проверки для Windows, их запускает windows.yml
+
+[tool.coverage.run]
+source = ["callsum"]
+# не считаем то, что на Linux не запустить, и самопроверку — её выполняет build.yml на готовых сборках
+omit = ["callsum/*_win.py", "callsum/selfcheck.py"]
+
+[tool.coverage.report]
+skip_covered = true
