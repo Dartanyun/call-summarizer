@@ -1,6 +1,6 @@
 # Саммари созвонов
 
-[![Версия](https://img.shields.io/badge/version-1.7.0-2f81f7)](CHANGELOG.md)
+[![Версия](https://img.shields.io/badge/version-1.8.0-2f81f7)](CHANGELOG.md)
 [![Скачивания](https://img.shields.io/github/downloads/Dartanyun/call-summarizer/total?label=downloads&color=2ea44f)](https://github.com/Dartanyun/call-summarizer/releases)
 [![CI](https://github.com/Dartanyun/call-summarizer/actions/workflows/ci.yml/badge.svg)](https://github.com/Dartanyun/call-summarizer/actions/workflows/ci.yml)
 [![Windows](https://github.com/Dartanyun/call-summarizer/actions/workflows/windows.yml/badge.svg)](https://github.com/Dartanyun/call-summarizer/actions/workflows/windows.yml)

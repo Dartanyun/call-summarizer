@@ -8,6 +8,8 @@
 
 ## [Не выпущено]
 
+## [1.8.0] — 2027-01-01
+
 ### Добавлено
 
 - Саммари, вопросы по созвонам и итоги недели теперь можно поручить не только Claude и Ollama, но и другим
@@ -279,7 +281,8 @@
 - Необязательная автоочистка старых аудиозаписей.
 - Светлая и тёмная тема, иконка приложения.
 
-[Не выпущено]: https://github.com/Dartanyun/call-summarizer/compare/v1.7.0...HEAD
+[Не выпущено]: https://github.com/Dartanyun/call-summarizer/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/Dartanyun/call-summarizer/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/Dartanyun/call-summarizer/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/Dartanyun/call-summarizer/compare/v1.5.2...v1.6.0
 [1.5.2]: https://github.com/Dartanyun/call-summarizer/compare/v1.5.1...v1.5.2
