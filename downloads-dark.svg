@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="300" viewBox="0 0 840 300" role="img"
+ font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,Helvetica,Arial,sans-serif">
+<title>Скачивания готовых сборок за всё время: 50 на 1 янв 2027</title>
+<rect width="840" height="300" rx="8" fill="#0d1117"/>
+<text x="20" y="34" font-size="16" font-weight="600" fill="#efefef">Скачивания за всё время, все версии</text>
+<text x="20" y="56" font-size="13" fill="#9c9c9c">История записывается с 1 янв 2027, обновлено 1 янв 2027</text>
+<line x1="56" x2="776" y1="260.0" y2="260.0" stroke="#2a3038"/>
+<text x="46" y="264.0" font-size="12" text-anchor="end" fill="#9c9c9c">0</text>
+<line x1="56" x2="776" y1="230.7" y2="230.7" stroke="#2a3038"/>
+<text x="46" y="234.7" font-size="12" text-anchor="end" fill="#9c9c9c">10</text>
+<line x1="56" x2="776" y1="201.3" y2="201.3" stroke="#2a3038"/>
+<text x="46" y="205.3" font-size="12" text-anchor="end" fill="#9c9c9c">20</text>
+<line x1="56" x2="776" y1="172.0" y2="172.0" stroke="#2a3038"/>
+<text x="46" y="176.0" font-size="12" text-anchor="end" fill="#9c9c9c">30</text>
+<line x1="56" x2="776" y1="142.7" y2="142.7" stroke="#2a3038"/>
+<text x="46" y="146.7" font-size="12" text-anchor="end" fill="#9c9c9c">40</text>
+<line x1="56" x2="776" y1="113.3" y2="113.3" stroke="#2a3038"/>
+<text x="46" y="117.3" font-size="12" text-anchor="end" fill="#9c9c9c">50</text>
+<line x1="56" x2="776" y1="84.0" y2="84.0" stroke="#2a3038"/>
+<text x="46" y="88.0" font-size="12" text-anchor="end" fill="#9c9c9c">60</text>
+<text x="56.0" y="282" font-size="12" text-anchor="middle" fill="#9c9c9c">1 янв</text>
+<text x="248.0" y="282" font-size="12" text-anchor="middle" fill="#9c9c9c">9 янв</text>
+<text x="416.0" y="282" font-size="12" text-anchor="middle" fill="#9c9c9c">16 янв</text>
+<text x="584.0" y="282" font-size="12" text-anchor="middle" fill="#9c9c9c">23 янв</text>
+<text x="776.0" y="282" font-size="12" text-anchor="middle" fill="#9c9c9c">31 янв</text>
+<circle cx="56.0" cy="113.3" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="67.0" y="118.3" font-size="15" font-weight="600" fill="#efefef">50</text>
+</svg>
