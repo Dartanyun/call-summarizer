@@ -6,6 +6,7 @@
 import io
 import json
 import os
+import shutil
 import sys
 import tarfile
 import threading
@@ -194,10 +195,16 @@ def test_hotkeys_without_kde(program, monkeypatch):
 
 # ---------------- автозапуск и две копии ----------------
 
-def test_autostart():
-    config.set_autostart(True)
-    text = config.AUTOSTART_FILE.read_text(encoding="utf-8")
-    assert f"{sys.executable} -m callsum --hidden" in text
+def test_autostart(program, monkeypatch):
+    def command():
+        config.set_autostart(True)
+        lines = config.AUTOSTART_FILE.read_text(encoding="utf-8").splitlines()
+        return next(line for line in lines if line.startswith("Exec="))
+
+    program(config.APP_ID, "")
+    assert command() == f"Exec={shutil.which(config.APP_ID)} --hidden"
+    monkeypatch.setenv("PATH", "")  # программа не установлена, запущена из исходников
+    assert command() == f"Exec={sys.executable} -m callsum --hidden"
     config.set_autostart(False)
     config.set_autostart(False)
     assert not config.AUTOSTART_FILE.exists()
