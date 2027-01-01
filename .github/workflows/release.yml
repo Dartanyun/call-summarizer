@@ -1,4 +1,7 @@
-# Релиз на GitHub по метке версии: git push --follow-tags после `python3 scripts/release.py bump …`.
+# Релиз на GitHub. Сначала `python3 scripts/release.py bump …`, затем одно из двух:
+# - git push --follow-tags — релиз соберётся по метке версии;
+# - отправить в main только коммит и нажать Actions → Release → Run workflow: метку версии
+#   из callsum/__init__.py этот запуск поставит сам, когда сборки пройдут проверку.
 # Сначала собираются и проверяются готовые сборки (build.yml), затем публикуется релиз
 # с текстом из CHANGELOG.md и сборками для Linux и Windows.
 name: Release
@@ -6,6 +9,10 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+
+# два запуска сразу не должны выпускать одну и ту же версию
+concurrency: release
 
 jobs:
   check:
@@ -14,11 +21,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Метка совпадает с версией
+        if: github.event_name == 'push'
         run: python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
+
+      - name: Запуск вручную — ветка main, версия ещё не выпущена
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python3 scripts/release.py check
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Релиз выпускается только из main, а выбрано $GITHUB_REF_NAME"; exit 1
+          fi
+          tag="v$(python3 scripts/release.py version)"
+          found=$(git ls-remote --tags origin "refs/tags/$tag")
+          if [ -n "$found" ]; then
+            echo "::error::Метка $tag уже есть — сначала поднимите версию: python3 scripts/release.py bump …"; exit 1
+          fi
 
   build:
     needs: check
     uses: ./.github/workflows/build.yml
+
+  # метка от GitHub Actions не запускает другие проверки — вызываем windows.yml сами;
+  # как и при обычной метке, публикацию она не задерживает
+  windows:
+    if: github.event_name == 'workflow_dispatch'
+    needs: check
+    uses: ./.github/workflows/windows.yml
 
   release:
     needs: build
@@ -61,4 +89,11 @@ jobs:
       - name: Публикация релиза
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Версия ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*
+        run: |
+          v=$(python3 scripts/release.py version)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag_args=(--verify-tag)
+          else
+            tag_args=(--target "$GITHUB_SHA")  # метку создаст сам релиз — на проверенном коммите
+          fi
+          gh release create "v$v" "${tag_args[@]}" --title "Версия $v" --notes-file notes.md dist/*

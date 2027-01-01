@@ -283,6 +283,9 @@ python3 scripts/release.py bump minor
 git push --follow-tags
 ```
 
+Можно и без отправки метки: отправьте в `main` только коммит (`git push`) и на GitHub нажмите
+Actions → Release → Run workflow — метка появится сама, когда сборки пройдут проверку.
+
 GitHub Actions соберёт и проверит готовые сборки для Linux и Windows и опубликует релиз с ними
 и текстом из CHANGELOG.md. Собрать самому (на той системе, для которой сборка):
 
