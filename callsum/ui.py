@@ -579,7 +579,7 @@ class MainWindow(QMainWindow):
                       + (f" или {self.bookmark_hotkey_label} из любого окна." if self.bookmark_hotkey_label else "."))
         self.rec_hint = hint
         hint.setWordWrap(True)
-        hint.setMaximumWidth(520)
+        hint.setFixedWidth(600)  # при плавающей ширине Qt ошибается с высотой и обрезает строки
         hint.setProperty("muted", True)
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         col.addSpacing(6)
