@@ -3,7 +3,7 @@
 Проверяет, что на месте всё, без чего программа не заработает: ffmpeg и кодек Opus, модули Qt,
 распознавание речи и определение говорящих. Нужна прежде всего для готовых сборок, в которые
 библиотеки упакованы заранее. С --full программа ещё и по-настоящему распознаёт пробный звук
-(скачает модель Whisper tiny, ~75 МБ, и модели определения говорящих, ~40 МБ) и открывает главное окно.
+(скачает модели Whisper tiny, ~75 МБ, GigaAM-v4, ~250 МБ, и определения говорящих, ~40 МБ) и открывает главное окно.
 Сборка для Windows работает без консоли, поэтому результат там смотрите в файле из --report.
 """
 
@@ -337,6 +337,17 @@ def run(args: list[str]) -> int:
             return f"модель tiny работает, слов в пробном звуке: {len(words)}"
 
         check("пробное распознавание (Whisper tiny)", transcribe_tone)
+
+        def gigaam_tone():
+            from . import gigaam, transcribe
+
+            transcribe.transcribe({"audio": tone}, gigaam.MODEL_NAME, "ru", lambda *a: None)
+            # тон — не речь, до модели он мог не дойти: прогоняем его через неё напрямую
+            tokens = gigaam.load(2).tokens(transcribe.decode(tone))
+            transcribe.unload_model()
+            return f"модель работает, фрагментов слов в пробном звуке: {len(tokens)}"
+
+        check("пробное распознавание (GigaAM-v4)", gigaam_tone)
 
         def diarize_tone():
             from . import speakers, transcribe
