@@ -1,28 +1,9 @@
 """Настоящее окно без экрана: страницы, поиск, темы и настройки открываются и показывают данные."""
 
-import pytest
-from PySide6.QtGui import QIcon
-
-from callsum import config, theme, ui
+from callsum import config, ui
 from callsum.help_view import HelpWindow, topics
 from callsum.settings_dialog import SettingsDialog
 from callsum.tasks_dialog import TasksDialog
-
-
-@pytest.fixture
-def window(app, call, monkeypatch):
-    # уведомления и поиск звонков обращаются к системе — здесь проверяем только окно
-    monkeypatch.setattr(ui.Notifier, "available", staticmethod(lambda: False))
-    theme.apply(app, "light")
-    w = ui.MainWindow(QIcon())
-    w.show()
-    app.processEvents()
-    yield w
-    w.watcher.stop()
-    w._quitting = True
-    w.close()
-    w.deleteLater()
-    app.processEvents()
 
 
 def test_call_page_shows_summary_transcript_and_stats(app, window, call):
