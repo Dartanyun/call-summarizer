@@ -37,7 +37,8 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports,
     excludes=["tkinter", "matplotlib", "torch", "IPython", "PySide6.QtQml", "PySide6.QtQuick",
-              "PySide6.QtWebEngineCore", "PySide6.QtPdf", "PySide6.Qt3DCore"],
+              "PySide6.QtWebEngineCore", "PySide6.QtPdf", "PySide6.Qt3DCore",
+              "pytest", "_pytest", "coverage"],  # инструменты для тестов, если они стоят в окружении сборки
     noarchive=False,
 )
 # Лишнее из Qt: экранная клавиатура, PDF, тема GTK (тянет за собой весь GTK машины сборки),

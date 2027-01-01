@@ -47,10 +47,10 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Системные библиотеки для Qt
+      - name: Системные библиотеки для Qt и ffmpeg
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libpulse0
+          sudo apt-get install -y -q ffmpeg libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libpulse0
 
       - name: Тесты
         run: |
