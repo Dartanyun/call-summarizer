@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from . import sections, speakers
+from . import sections, speakers, tags
 from .storage import Call
 
 _H1 = re.compile(r"\A\s*#\s+[^\n]*\n*")
@@ -242,6 +242,12 @@ def _yaml(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _obsidian_tag(name: str) -> str:
+    """В тегах Obsidian нельзя пробелы и большинство знаков, и тег не может быть из одних цифр."""
+    tag = re.sub(r"[^\w/-]+", "-", name).strip("-/")
+    return f"{tag}-" if tag.isdigit() else tag
+
+
 def obsidian_note(call: Call) -> str:
     """Заметка с метаданными (дата, участники-ссылки, теги) — их видят поиск, Dataview и граф Obsidian."""
     people = _people(call)
@@ -256,7 +262,8 @@ def obsidian_note(call: Call) -> str:
         front.append(f"calendar: {_yaml(cal['title'])}")
     if call.meta.get("template"):
         front.append(f"type: {call.meta['template']}")
-    front += ["tags:", "  - созвон", "---"]
+    own = [_obsidian_tag(t.name) for t in tags.of(call, tags.load())]
+    front += ["tags:", *(f"  - {t}" for t in dict.fromkeys(["созвон", *own]) if t), "---"]
     parts = ["\n".join(front), f"# {call.title}"]
     if call.summary():
         parts.append(body(call))

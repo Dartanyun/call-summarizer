@@ -10,19 +10,20 @@ import sys
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import __version__, sections, storage
+from . import __version__, sections, storage, tags
 
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
     {
         "name": "list_calls",
-        "description": "Список записанных созвонов (новые сначала). Можно фильтровать по тексту, участнику или числу дней.",
+        "description": "Список записанных созвонов (новые сначала). Можно фильтровать по тексту, участнику, тегу или числу дней.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Поиск по названию, саммари или участникам"},
                 "participant": {"type": "string", "description": "Имя участника (подстрока без учёта регистра)"},
+                "tag": {"type": "string", "description": "Название тега, например «Работа» (без учёта регистра)"},
                 "days": {"type": "integer", "description": "Только созвоны за последние N дней"},
                 "limit": {"type": "integer", "description": "Максимум результатов (по умолчанию 20, макс. 100)"},
             },
@@ -100,6 +101,7 @@ def _call_brief(call: storage.Call) -> dict[str, Any]:
         "status": call.status,
         "app": call.meta.get("app") or "",
         "participants": call.participants(),
+        "tags": [t.name for t in tags.of(call, tags.load())],
         "has_summary": bool(call.summary()),
         "has_transcript": call.has_transcript(),
     }
@@ -108,6 +110,8 @@ def _call_brief(call: storage.Call) -> dict[str, Any]:
 def _tool_list_calls(args: dict[str, Any]) -> dict[str, Any]:
     query = str(args.get("query") or "").strip().lower()
     participant = str(args.get("participant") or "").strip().lower()
+    tag = str(args.get("tag") or "").strip().casefold()
+    library = tags.load()
     days = args.get("days")
     limit = max(1, min(100, int(args.get("limit") or 20)))
     since = datetime.now() - timedelta(days=int(days)) if days else None
@@ -118,6 +122,8 @@ def _tool_list_calls(args: dict[str, Any]) -> dict[str, Any]:
             continue
         people = call.participants()
         if participant and not any(participant in p.lower() for p in people):
+            continue
+        if tag and tag not in (t.name.casefold() for t in tags.of(call, library)):
             continue
         if query:
             hay = " ".join([call.title, *people, call.summary()]).lower()

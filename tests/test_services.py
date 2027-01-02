@@ -245,6 +245,9 @@ def tool(name, **arguments):
 def test_mcp_tools(call):
     assert tool("list_calls", participant="ира")["calls"][0]["id"] == call.id
     assert tool("list_calls", query="бюджет")["count"] == 0
+    call.save(tags=["work", "удалённый"])
+    assert tool("list_calls", tag="работа")["calls"][0]["tags"] == ["Работа"]
+    assert tool("list_calls", tag="личное")["count"] == 0
     found = tool("search_calls", query="сервер")["matches"][0]["snippets"]
     assert {"summary", "transcript"} == {s["where"] for s in found}
     summary = tool("get_call_summary", call_id=call.id)

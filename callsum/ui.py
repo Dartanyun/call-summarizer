@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from . import (
     audio, callwatch, config, digest, export, live, llm, osdeps, render, sections, speakers, stats, storage,
-    templates, theme, voices,
+    tags, templates, theme, voices,
 )
 from .ask_view import AskPage, DigestPage
 from .pipeline import Pipeline
@@ -28,8 +28,9 @@ from .notify import Notifier
 from .player import PlayerBar
 from .settings_dialog import SettingsDialog
 from .speaker_dialog import SpeakerDialog
+from .tags_dialog import TagsDialog
 from .widgets import (
-    ROLE_CHIP, ROLE_ID, ROLE_KIND, ROLE_PROGRESS, ROLE_SUB, ROLE_TITLE, Banner, CallDelegate,
+    ROLE_CHIP, ROLE_ID, ROLE_KIND, ROLE_PROGRESS, ROLE_SUB, ROLE_TAGS, ROLE_TITLE, Banner, CallDelegate,
     FlowLayout, LevelMeter, PulseDot, Segmented, Toast, icon_button, refresh_icons, set_icon,
 )
 
@@ -43,6 +44,8 @@ MONTHS = ["января", "февраля", "марта", "апреля", "ма�
 
 BUSY_CHIPS = {"queued": "в очереди", "importing": "импорт", "transcribing": "распознаётся",
               "diarizing": "говорящие…", "summarizing": "саммари…"}
+
+NO_TAGS = ""  # пункт фильтра «Без тегов»
 
 # отметку «важный момент» ставим чуть раньше нажатия: обычно жмут, уже услышав важное
 BOOKMARK_LEAD = 3.0
@@ -136,6 +139,8 @@ class MainWindow(QMainWindow):
         self.help_window = None
         self._timeline_key = None
         self._search_hits: dict[str, bool] = {}
+        self.tags = tags.load()
+        self.tag_filter: set[str] = set()  # какие теги показывать в списке; пусто — все созвоны
 
         self.pipeline = Pipeline(lambda: dict(self.cfg))
         self.pipeline.status.connect(self.on_status)
@@ -284,7 +289,20 @@ class MainWindow(QMainWindow):
         self.search_icon = self.search.addAction(theme.icon("search", theme.C["faint"]),
                                                  QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(lambda _: self.search_timer.start())
-        v.addWidget(self.search)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        row.addWidget(self.search, 1)
+        self.btn_filter = icon_button("tag", "Показать созвоны с тегом")
+        self.btn_filter.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.filter_menu = QMenu(self)
+        self.filter_menu.aboutToShow.connect(self._fill_filter_menu)
+        self.btn_filter.setMenu(self.filter_menu)
+        row.addWidget(self.btn_filter)
+        v.addLayout(row)
+        self.filter_box = QWidget()
+        self.filter_chips = FlowLayout(self.filter_box, spacing=6)
+        self.filter_box.hide()
+        v.addWidget(self.filter_box)
 
         self.list = QListWidget()
         self.list.setObjectName("CallList")
@@ -448,8 +466,9 @@ class MainWindow(QMainWindow):
         self.title_label.setWordWrap(True)
         self.title_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         tcol.addWidget(self.title_label)
-        meta = QHBoxLayout()
-        meta.setSpacing(18)
+        # в узком окне строка переносится: иначе она распирает шапку, и название обрезается
+        meta_box = QWidget()
+        meta = FlowLayout(meta_box, spacing=18)
         self.meta_date_w, self.meta_date = self._meta_item("calendar")
         self.meta_dur_w, self.meta_dur = self._meta_item("clock")
         self.meta_src_w, self.meta_src = self._meta_item("file")
@@ -458,8 +477,12 @@ class MainWindow(QMainWindow):
         self.meta_audio.setText("аудио удалено")
         for w in (self.meta_date_w, self.meta_dur_w, self.meta_people_w, self.meta_src_w, self.meta_audio_w):
             meta.addWidget(w)
-        meta.addStretch()
-        tcol.addLayout(meta)
+        tcol.addWidget(meta_box)
+        tags_box = QWidget()
+        self.tag_chips = FlowLayout(tags_box, spacing=6)
+        self._tags_key = None
+        self.tag_menu = QMenu(self)
+        tcol.addWidget(tags_box)
         header.addLayout(tcol, 1)
 
         self.btn_primary = QPushButton()
@@ -780,6 +803,7 @@ class MainWindow(QMainWindow):
         for label, name, color, size in self._themed_pixmaps:
             label.setPixmap(theme.pixmap(name, theme.C[color], size))
         self.search_icon.setIcon(theme.icon("search", theme.C["faint"]))
+        self.update_filter()
         self.banner.refresh_theme()
         self.player.refresh_theme()
         self._timeline_key = None
@@ -807,10 +831,14 @@ class MainWindow(QMainWindow):
                     call.save(status="error", error="Обработка была прервана.")
 
     def reload_list(self, select: str | None = None):
-        select = select or self.current_id()
         fresh = storage.list_calls()
         # сохраняем те же объекты Call, с которыми работает фоновая очередь
         self.calls = {c.id: self.calls.get(c.id, c) for c in fresh}
+        if select in self.calls and not self._tag_match(self.calls[select]):
+            # просят показать определённый созвон (новая запись, ссылка из ответа) — фильтр не должен его прятать
+            self.tag_filter.clear()
+            self.update_filter()
+        select = select or self.current_id()
         query = self.search.text().strip().lower()
 
         self.list.blockSignals(True)
@@ -819,8 +847,11 @@ class MainWindow(QMainWindow):
         shown = 0
         self._search_hits: dict[str, bool] = {}
         for call in self.calls.values():
+            if not self._tag_match(call):
+                continue
             snippet = None
-            if query and query not in call.title.lower() and query not in call.summary().lower():
+            if (query and query not in call.title.lower() and query not in call.summary().lower()
+                    and not any(query in t.name.lower() for t in tags.of(call, self.tags))):
                 snippet = self._transcript_snippet(call, query)
                 if snippet is None:
                     continue
@@ -842,8 +873,9 @@ class MainWindow(QMainWindow):
             shown += 1
             if call.id == select:
                 self.list.setCurrentItem(item)
-        if query and not shown:
-            empty = QListWidgetItem("Ничего не найдено")
+        if (query or self.tag_filter) and not shown:
+            empty = QListWidgetItem("Ничего не найдено" if query else "Нет созвонов с таким тегом"
+                                    if self.tag_filter != {NO_TAGS} else "Все созвоны с тегами")
             empty.setData(ROLE_KIND, "header")
             empty.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list.addItem(empty)
@@ -855,7 +887,8 @@ class MainWindow(QMainWindow):
         self.list.blockSignals(False)
 
         n = len(self.calls)
-        self.footer.setText(f"{n} {plural(n, 'созвон', 'созвона', 'созвонов')}" if n else "")
+        total = f"{n} {plural(n, 'созвон', 'созвона', 'созвонов')}" if n else ""
+        self.footer.setText(f"{shown} из {n}" if self.tag_filter and n else total)
         self.show_current()
 
     @staticmethod
@@ -923,6 +956,7 @@ class MainWindow(QMainWindow):
         item.setData(ROLE_TITLE, call.title)
         item.setData(ROLE_SUB, " · ".join(sub))
         item.setData(ROLE_CHIP, self._chip(call))
+        item.setData(ROLE_TAGS, [(t.name, t.color) for t in tags.of(call, self.tags)])
         _, frac = self.status_text.get(call.id, ("", -1.0))
         show_prog = self.pipeline.is_busy(call.id) and not self.pipeline.is_cancelling(call.id) and frac >= 0
         item.setData(ROLE_PROGRESS, frac if show_prog else None)
@@ -1053,6 +1087,7 @@ class MainWindow(QMainWindow):
         self.meta_people_w.setVisible(people > 1)
         self.meta_people.setText(f"{people} {plural(people, 'участник', 'участника', 'участников')}")
         self.update_people(call)
+        self.update_tags(call)
         self.meta_audio_w.setVisible(bool(call.meta.get("audio_deleted")) and not call.tracks())
         self._update_timeline(call)
         if getattr(self, "_search_call", None) != call.id:
@@ -1345,6 +1380,7 @@ class MainWindow(QMainWindow):
             keep.setCheckable(True)
             keep.setChecked(bool(call.meta.get("keep_audio")))
             keep.toggled.connect(lambda on, c=call: c.save(keep_audio=on))
+        self._fill_tag_menu(m.addMenu(theme.icon("tag", theme.C["muted"]), "Теги"), call)
         m.addAction(theme.icon("pencil", theme.C["muted"]), "Переименовать…", self.rename_current)
         m.addAction(theme.icon("folder", theme.C["muted"]), "Открыть папку", self.open_folder)
         m.addSeparator()
@@ -1506,6 +1542,132 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _=False, sids=sids: self.rename_speaker_dialog(sids))
             self.chips.addWidget(b)
 
+    # ---------- теги ----------
+
+    def update_tags(self, call: storage.Call):
+        own = tags.of(call, self.tags)
+        key = (call.id, tuple(own), theme.is_dark)
+        if key == self._tags_key:
+            return
+        self._tags_key = key
+        self.tag_chips.clear()
+        for t in own:
+            b = QPushButton(t.name.replace("&", "&&"))
+            b.setIcon(theme.icon("dot", theme.tag_color(t.color), 12))
+            b.setIconSize(QSize(10, 10))
+            b.setToolTip("Нажмите, чтобы изменить теги")
+            self._add_tag_chip(b)
+        b = QPushButton("Тег" if own else "Добавить тег")
+        b.setProperty("add", True)
+        b.setToolTip("Отметить созвон тегом: работа, личное или свой")
+        b.setAccessibleName("Добавить тег")
+        b.setIcon(theme.icon("plus", theme.C["muted"]))
+        b.setIconSize(QSize(13, 13))
+        self._add_tag_chip(b)
+
+    def _add_tag_chip(self, b: QPushButton):
+        b.setObjectName("Chip")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(lambda: self.show_tag_menu(b.mapToGlobal(b.rect().bottomLeft())))
+        self.tag_chips.addWidget(b)
+
+    def show_tag_menu(self, pos):
+        call = self.current_call()
+        if call:
+            self.tag_menu.clear()
+            self._fill_tag_menu(self.tag_menu, call)
+            self.tag_menu.popup(pos)
+
+    def _tag_action(self, menu: QMenu, name: str, color: str, on: bool, slot):
+        menu.addAction(theme.icon("ring_on" if on else "ring", theme.tag_color(color)),
+                       name.replace("&", "&&"), slot)
+
+    def _fill_tag_menu(self, menu: QMenu, call: storage.Call):
+        own = {t.id for t in tags.of(call, self.tags)}
+        for t in self.tags:
+            self._tag_action(menu, t.name, t.color, t.id in own,
+                             lambda t=t: self.set_tag(call, t.id, t.id not in own))
+        menu.addSeparator()
+        menu.addAction(theme.icon("plus", theme.C["muted"]), "Новый тег…", lambda: self.edit_tags(call))
+        menu.addAction(theme.icon("settings", theme.C["muted"]), "Настроить теги…", lambda: self.edit_tags())
+
+    def set_tag(self, call: storage.Call, tag_id: str, on: bool):
+        call.set_tag(tag_id, on)
+        self._tags_changed(call)
+
+    def _tags_changed(self, call: storage.Call):
+        if self.tag_filter or self.search.text().strip():
+            self.reload_list()  # созвон мог перестать подходить под фильтр
+        else:
+            self.refresh_item(call.id)
+            self.show_current()
+
+    def edit_tags(self, call: storage.Call | None = None):
+        """Окно «Теги». Если передан созвон, созданные в окне теги сразу ставятся ему."""
+        notes = {}
+        for t in self.tags:
+            n = sum(t.id in c.tag_ids() for c in self.calls.values())
+            notes[t.id] = f"{n} {plural(n, 'созвон', 'созвона', 'созвонов')}" if n else ""
+        dlg = TagsDialog(self, self.tags, notes, add_new=call is not None)
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        dlg.deleteLater()
+        if not accepted:
+            return
+        before, self.tags = self.tags, dlg.result_tags()
+        tags.save(self.tags)
+        for tag_id in {t.id for t in before} - {t.id for t in self.tags}:
+            self.tag_filter.discard(tag_id)
+            for c in self.calls.values():
+                if tag_id in c.tag_ids():
+                    c.set_tag(tag_id, False)
+        if call is not None:
+            for tag_id in dlg.created():
+                call.set_tag(tag_id, True)
+        self.update_filter()
+        self.reload_list()
+
+    def _tag_match(self, call: storage.Call) -> bool:
+        if not self.tag_filter or call is self.recording_call:
+            return True
+        own = {t.id for t in tags.of(call, self.tags)}
+        return bool(own & self.tag_filter) if own else NO_TAGS in self.tag_filter
+
+    def _fill_filter_menu(self):
+        m = self.filter_menu
+        m.clear()
+        for t in [*self.tags, tags.Tag(NO_TAGS, "Без тегов", "muted")]:
+            self._tag_action(m, t.name, t.color, t.id in self.tag_filter, lambda t=t: self.toggle_filter(t.id))
+        m.addSeparator()
+        if self.tag_filter:
+            m.addAction(theme.icon("x", theme.C["muted"]), "Показать все созвоны", self.clear_filter)
+        m.addAction(theme.icon("settings", theme.C["muted"]), "Настроить теги…", lambda: self.edit_tags())
+
+    def toggle_filter(self, tag_id: str):
+        self.tag_filter ^= {tag_id}
+        self.update_filter()
+        self.reload_list()
+
+    def clear_filter(self):
+        self.tag_filter.clear()
+        self.update_filter()
+        self.reload_list()
+
+    def update_filter(self):
+        """Плашки включённых фильтров под поиском; нажатие на плашку убирает её."""
+        self.btn_filter.setIcon(theme.icon("tag", theme.C["accent" if self.tag_filter else "muted"]))
+        self.filter_chips.clear()
+        self.filter_box.setVisible(bool(self.tag_filter))
+        for t in [*self.tags, tags.Tag(NO_TAGS, "Без тегов", "muted")]:
+            if t.id in self.tag_filter:
+                b = QPushButton(t.name.replace("&", "&&") + "  ✕")
+                b.setObjectName("Chip")
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setIcon(theme.icon("dot", theme.tag_color(t.color), 12))
+                b.setIconSize(QSize(10, 10))
+                b.setToolTip("Убрать из фильтра")
+                b.clicked.connect(lambda _=False, i=t.id: self.toggle_filter(i))
+                self.filter_chips.addWidget(b)
+
     def rename_speaker_dialog(self, sids: list[str]):
         call = self.current_call()
         if not call:
@@ -1516,9 +1678,6 @@ class MainWindow(QMainWindow):
         names = call.speaker_names()
         defaults = speakers.default_names(list(names))
         sid = sids[0]
-        paras = [p for p in call.paragraphs() if p.get("speaker") in sids]
-        quotes = [p["text"] for p in sorted(paras, key=lambda p: -len(p["text"]))[:2]]
-        quotes = [q if len(q) <= 160 else q[:157].rsplit(" ", 1)[0] + "…" for q in quotes]
         talk = speakers.talk_time(call.paragraphs())
         share = sum(talk.get(s, 0.0) for s in sids) / (sum(talk.values()) or 1.0)
         current = names[sid] if names[sid] != defaults.get(sid) else ""
@@ -1526,8 +1685,10 @@ class MainWindow(QMainWindow):
                            if call.meta.get("speaker_suggestions", {}).get(s)), "")
         others = sorted({n for s, n in names.items() if s not in sids and s != speakers.ME})
         dlg = SpeakerDialog(self, names[sid], current, theme.speaker_colors(names)[sid], share,
-                            quotes, suggestion, others)
+                            call.fragments(sids), suggestion, others, self.player if call.tracks() else None)
         result = dlg.exec()
+        self.player.end_fragments()
+        dlg.deleteLater()
         if result == QDialog.DialogCode.Accepted:
             new = dlg.name()
         elif result == SpeakerDialog.RESET:

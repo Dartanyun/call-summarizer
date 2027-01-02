@@ -20,6 +20,7 @@ ROLE_TITLE = Qt.ItemDataRole.UserRole + 2
 ROLE_SUB = Qt.ItemDataRole.UserRole + 3
 ROLE_CHIP = Qt.ItemDataRole.UserRole + 4     # (текст, тон) или None
 ROLE_PROGRESS = Qt.ItemDataRole.UserRole + 5  # 0..1 или -1
+ROLE_TAGS = Qt.ItemDataRole.UserRole + 6     # [(название, цвет)] — теги созвона
 
 
 def _qc(name: str, alpha: float | None = None) -> QColor:
@@ -109,8 +110,13 @@ class CallDelegate(QStyledItemDelegate):
         p.setFont(mf)
         p.setPen(_qc("muted"))
         mfm = QFontMetrics(mf)
-        sub = mfm.elidedText(index.data(ROLE_SUB) or "", Qt.TextElideMode.ElideRight, int(inner.width()))
-        p.drawText(QRectF(inner.left(), inner.bottom() - mfm.height(), inner.width(), mfm.height()),
+        line = QRectF(inner.left(), inner.bottom() - mfm.height(), inner.width(), mfm.height())
+        text = index.data(ROLE_SUB) or ""
+        sub_w = inner.width() - self._paint_tags(p, line, index.data(ROLE_TAGS), sf, mfm.horizontalAdvance(text))
+        p.setFont(mf)
+        p.setPen(_qc("muted"))
+        sub = mfm.elidedText(text, Qt.TextElideMode.ElideRight, int(sub_w))
+        p.drawText(QRectF(line.left(), line.top(), sub_w, line.height()),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sub)
 
         # тонкая полоска прогресса по низу карточки
@@ -122,6 +128,38 @@ class CallDelegate(QStyledItemDelegate):
             p.setBrush(_qc("accent"))
             p.drawRoundedRect(QRectF(track.left(), track.top(), track.width() * prog, track.height()), 1.25, 1.25)
         p.restore()
+
+
+    @staticmethod
+    def _paint_tags(p: QPainter, line: QRectF, tags, font: QFont, text_w: int) -> float:
+        """Теги справа в строке подписи: с названиями, а если не помещаются — цветными точками.
+        Возвращает занятую ширину."""
+        if not tags:
+            return 0.0
+        fm = QFontMetrics(font)
+        widths = [fm.horizontalAdvance(name) + 24 for name, _c in tags]
+        named = sum(widths) + 4 * (len(tags) - 1) <= line.width() - text_w - 10
+        if not named:
+            tags = tags[:8]
+            widths = [8] * len(tags)
+        total = sum(widths) + 4 * (len(tags) - 1)
+        x, cy = line.right() - total, line.center().y()
+        for (name, color), w in zip(tags, widths, strict=True):
+            color = theme.tag_color(color)
+            p.setPen(Qt.PenStyle.NoPen)
+            if named:
+                h = fm.height() + 2
+                p.setBrush(_qc(color, 0.18))
+                p.drawRoundedRect(QRectF(x, cy - h / 2, w, h), h / 2, h / 2)
+                p.setPen(_qc("text"))
+                p.setFont(font)
+                p.drawText(QRectF(x + 17, cy - h / 2, w - 17, h),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
+                p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_qc(color))
+            p.drawEllipse(QPointF(x + (10 if named else 4), cy), 3.5, 3.5)
+            x += w + 4
+        return total + 10
 
 
 class LevelMeter(QWidget):
@@ -436,10 +474,12 @@ class FlowLayout(QLayout):
     def _do_layout(self, rect: QRect, test: bool) -> int:
         x, y, line_h = rect.x(), rect.y(), 0
         for item in self._items:
+            if item.isEmpty():
+                continue  # скрытый виджет места не занимает
             hint = item.sizeHint()
             if x + hint.width() > rect.right() and line_h > 0:
                 x = rect.x()
-                y += line_h + self._spacing
+                y += line_h + min(8, self._spacing)
                 line_h = 0
             if not test:
                 item.setGeometry(QRect(QPoint(x, y), hint))

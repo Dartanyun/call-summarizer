@@ -141,6 +141,27 @@ class Call:
         paras = self.paragraphs()
         return transcribe.format_transcript(paras, speakers.default_names(speakers.speaker_ids(paras)))
 
+    def fragments(self, sids: list[str], count: int = 2, limit: int = 160) -> list[dict]:
+        """Самые длинные реплики говорящего для окна «Кто это?»: [{"start", "end", "text"}].
+        Длинная реплика обрезается — и текст, и время, чтобы звучало то же, что написано."""
+        paras = [p for p in self.paragraphs() if p.get("speaker") in sids]
+        paras = sorted(paras, key=lambda p: -len(p["text"]))[:count]
+        words = self.words() if any(len(p["text"]) > limit for p in paras) else []
+        out = []
+        for p in paras:
+            text, end = p["text"], p["end"]
+            if len(text) > limit:
+                text = text[:limit - 3].rsplit(" ", 1)[0] + "…"
+                size = 0
+                for w in words:
+                    if p["start"] - 0.01 <= w["s"] < p["end"]:
+                        size += len(w["w"])
+                        if size >= len(text) - 1:
+                            end = min(end, w["e"])
+                            break
+            out.append({"start": p["start"], "end": end, "text": text})
+        return out
+
     # имена говорящих
     def speaker_names(self) -> dict[str, str]:
         names = speakers.default_names(speakers.speaker_ids(self.paragraphs()))
@@ -242,6 +263,15 @@ class Call:
 
     def tasks(self) -> list[sections.Task]:
         return sections.tasks(self.summary(), self.created.date())
+
+    # теги: идентификаторы из tags.json
+    def tag_ids(self) -> list[str]:
+        ids = self.meta.get("tags")
+        return [t for t in ids if isinstance(t, str)] if isinstance(ids, list) else []
+
+    def set_tag(self, tag_id: str, on: bool) -> None:
+        ids = [t for t in self.tag_ids() if t != tag_id]
+        self.save(tags=[*ids, tag_id] if on else ids)
 
     def participants(self) -> list[str]:
         """Имена участников без повторов (спикеры с одинаковым именем — один человек)."""

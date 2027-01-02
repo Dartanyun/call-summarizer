@@ -87,6 +87,11 @@ _ICONS = {
     "key": '<circle cx="8" cy="15" r="4"/><path d="m11 12 8.5-8.5"/><path d="m16.5 6.5 2.5 2.5"/><path d="m14 9 2 2"/>',
     "text": '<path d="M5 6h14"/><path d="M5 11h14"/><path d="M5 16h9"/>',
     "users": '<circle cx="9" cy="8.5" r="3.3"/><path d="M3 19.5a6 6 0 0 1 12 0"/><path d="M15.5 5.4a3.3 3.3 0 0 1 0 6.2"/><path d="M17.5 14.2a6 6 0 0 1 3.5 5.3"/>',
+    "tag": '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h6.2a2 2 0 0 1 1.4.6l6.6 6.6a1.9 1.9 0 0 1 0 2.7l-5.8 5.8a1.9 1.9 0 0 1-2.7 0l-6.6-6.6a2 2 0 0 1-.6-1.4z"/><circle cx="8.6" cy="8.6" r="1.3" fill="currentColor"/>',
+    "plus": '<path d="M12 5.5v13"/><path d="M5.5 12h13"/>',
+    "ring": '<circle cx="12" cy="12" r="7.5"/>',
+    "ring_on": '<circle cx="12" cy="12" r="7.5" fill="currentColor"/><path d="m8.6 12.2 2.4 2.4 4.4-4.8" stroke="#ffffff" stroke-width="2.2"/>',
+    "swatch": '<circle cx="12" cy="12" r="8.5" fill="currentColor" stroke="none"/>',
     "dot": '<circle cx="12" cy="12" r="5" fill="currentColor" stroke="none"/>',
     "play": '<path d="M8.5 5.8v12.4a.8.8 0 0 0 1.2.7l9.6-6.2a.8.8 0 0 0 0-1.4L9.7 5.1a.8.8 0 0 0-1.2.7z" fill="currentColor" stroke="none"/>',
     "pause": '<rect x="6.8" y="5.5" width="3.8" height="13" rx="1.2" fill="currentColor" stroke="none"/><rect x="13.4" y="5.5" width="3.8" height="13" rx="1.2" fill="currentColor" stroke="none"/>',
@@ -209,6 +214,19 @@ def speaker_colors(names: dict[str, str]) -> dict[str, str]:
             by_name[name] = C[f"spk{len(by_name) % 8}"]
         out[sid] = by_name[name]
     return out
+
+
+def tag_color(color: str) -> str:
+    """Цвет тега в текущей теме. Слишком тёмный (или светлый) свой цвет подтягиваем, чтобы он был виден на фоне."""
+    if color in C:
+        return C[color]
+    c = QColor(color)
+    hue, sat, light, _a = c.getHslF()
+    visible = max(light, 0.45) if is_dark else min(light, 0.6)
+    if visible == light:
+        return color
+    c.setHslF(max(0.0, hue), sat, visible)
+    return c.name()
 
 
 def system_is_dark() -> bool:
@@ -345,6 +363,8 @@ QPushButton#Chip {{
 }}
 QPushButton#Chip:hover {{ background: {hover}; }}
 QPushButton#Chip[auto="true"] {{ border: 1px dashed {faint}; }}
+QPushButton#Chip[add="true"] {{ background: transparent; border: 1px dashed {faint}; color: {muted}; }}
+QPushButton#Chip[add="true"]:hover {{ background: {hover}; color: {text}; }}
 #Hint {{ color: {faint}; }}
 #Player {{ background: {card}; border: 1px solid {border}; border-radius: 14px; }}
 QToolButton#PlayButton {{ background: {accent}; border-radius: 17px; padding: 8px; }}

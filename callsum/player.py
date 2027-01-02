@@ -170,6 +170,8 @@ class Timeline(QWidget):
 
 class PlayerBar(QFrame):
     position = Signal(float)          # текущая позиция, секунды
+    halted = Signal()                 # звук остановился: пауза, конец записи или ошибка
+    message = Signal(str)             # что написано в строке состояния («Готовлю запись…», ошибка)
     _prepared = Signal(str, str)      # call_id, путь к файлу (из фонового потока)
     _failed = Signal(str, str)
 
@@ -184,6 +186,9 @@ class PlayerBar(QFrame):
         self._preparing = False
         self._pending: float | None = None
         self._speed = 0
+        self._fragment: tuple[float, float] | None = None  # звучит только этот отрезок (окно «Кто это?»)
+        self._fragment_started = False
+        self._before: tuple[float, bool] | None = None     # место и воспроизведение до прослушивания отрезков
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 8, 14, 8)
@@ -217,11 +222,11 @@ class PlayerBar(QFrame):
 
         self.player.positionChanged.connect(self._on_position)
         self.player.durationChanged.connect(lambda d: self.timeline.set_duration(d / 1000))
-        self.player.playbackStateChanged.connect(lambda _s: self._update_icon())
+        self.player.playbackStateChanged.connect(self._on_state)
         self.player.mediaStatusChanged.connect(self._on_status)
-        self.player.errorOccurred.connect(lambda _e, msg: self.status.setText(f"Ошибка: {msg}"))
+        self.player.errorOccurred.connect(lambda _e, msg: self._fail(f"Ошибка: {msg}"))
         self._prepared.connect(self._on_prepared)
-        self._failed.connect(lambda _cid, msg: (self.status.setText(msg), setattr(self, "_preparing", False)))
+        self._failed.connect(lambda _cid, msg: (setattr(self, "_preparing", False), self._fail(msg)))
         self._update_icon()
         self._update_speed()
 
@@ -234,7 +239,8 @@ class PlayerBar(QFrame):
         self.player.stop()
         self.player.setSource(QUrl())
         self._call, self._loaded, self._pending = call, False, None
-        self.status.setText("")
+        self._fragment = self._before = None
+        self._set_status("")
         self.timeline.set_data(call.duration if call else 0.0, [], [])
         self.timeline.set_position(0)
         self.time.setText(f"0:00 / {_fmt(int((call.duration if call else 0) * 1000))}")
@@ -250,6 +256,30 @@ class PlayerBar(QFrame):
             self._apply_pending()
         else:
             self._ensure_loaded()
+
+    def play_fragment(self, start: float, end: float):
+        """Проиграть только отрезок записи. Когда отрезки больше не нужны — end_fragments()."""
+        if self._before is None:
+            self._before = (self.current_position(), self.is_playing())
+        self._fragment, self._fragment_started = (start, end), False
+        self.play_at(start)
+
+    def stop_fragment(self):
+        self._pending = None
+        if self.is_playing():
+            self.player.pause()
+
+    def end_fragments(self):
+        """Возвращает плеер туда, где он был до прослушивания отрезков."""
+        if self._before is None:
+            return
+        position, playing = self._before
+        self.stop_fragment()
+        if self._loaded:
+            self.player.setPosition(int(position * 1000))
+        self._fragment = self._before = None
+        if playing:
+            self.player.play()
 
     def toggle(self):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -274,6 +304,19 @@ class PlayerBar(QFrame):
 
     # ---------- внутреннее ----------
 
+    def _set_status(self, text: str):
+        self.status.setText(text)
+        self.message.emit(text)
+
+    def _fail(self, text: str):
+        self._set_status(text)
+        self.halted.emit()
+
+    def _on_state(self, _state):
+        self._update_icon()
+        if not self.is_playing():
+            self.halted.emit()
+
     def _ensure_loaded(self):
         call = self._call
         if call is None:
@@ -286,7 +329,7 @@ class PlayerBar(QFrame):
             return
         # старые записи с двумя дорожками: сводим их один раз в фоне
         self._preparing = True
-        self.status.setText("Готовлю запись…")
+        self._set_status("Готовлю запись…")
         tracks, dst, cid = call.tracks(), call.path / "playback.ogg", call.id
 
         def work():
@@ -300,7 +343,7 @@ class PlayerBar(QFrame):
 
     def _on_prepared(self, call_id: str, path: str):
         self._preparing = False
-        self.status.setText("")
+        self._set_status("")
         if self._call is not None and self._call.id == call_id:
             self._load(Path(path))
 
@@ -328,7 +371,15 @@ class PlayerBar(QFrame):
         self.timeline.set_position(ms / 1000)
         if not self.timeline._drag:
             self._show_time(ms)
-        self.position.emit(ms / 1000)
+        if self._fragment is None:
+            self.position.emit(ms / 1000)
+            return
+        start, end = self._fragment
+        if ms < end * 1000:
+            # прежнее место могло быть дальше конца отрезка — ждём, пока плеер перейдёт к началу
+            self._fragment_started = self._fragment_started or ms >= start * 1000 - 500
+        elif self._fragment_started and self.is_playing():
+            self.player.pause()
 
     def _show_time(self, ms: int):
         self.time.setText(f"{_fmt(ms)} / {_fmt(int(self.timeline.duration * 1000))}")

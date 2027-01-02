@@ -1,5 +1,6 @@
 """Действия в окне: запись, обработка, исправления, экспорт, вопросы, настройки, обновления."""
 
+import subprocess
 import sys
 import time
 from datetime import date, datetime, timedelta
@@ -7,18 +8,20 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer, QUrl
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QInputDialog, QMessageBox, QPushButton,
+    QApplication, QColorDialog, QComboBox, QDialog, QFileDialog, QInputDialog, QLabel, QMessageBox, QPushButton,
 )
 
 from callsum import (
-    audio, callwatch, cloud, config, digest, help_view, installs, live, llm, osdeps, player, speakers, storage, trackers, ui,
+    audio, callwatch, cloud, config, digest, help_view, installs, live, llm, osdeps, player, speakers, storage, tags,
+    trackers, ui,
     update_view, updates, voices,
 )
 from callsum.ask_view import link_citations
 from callsum.settings_dialog import SettingsDialog
 from callsum.speaker_dialog import SpeakerDialog
+from callsum.tags_dialog import TagsDialog
 from callsum.tasks_dialog import TasksDialog
 
 YES, NO = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
@@ -426,6 +429,87 @@ def test_speaker_is_named_and_remembered(opened, call, monkeypatch):
     opened.rename_speaker_dialog([sid])
 
 
+# ---------------- теги ----------------
+
+def shown_calls(w):
+    return [i for i in (w.list.item(n).data(ui.ROLE_ID) for n in range(w.list.count())) if i]
+
+
+def test_tags_are_set_and_filter_the_list(opened, call):
+    w = opened
+    other = storage.new_call("record", title="Другой")
+    w.reload_list()
+    w._fill_more_menu()
+    menu = menu_action(w.more_menu, "Теги").menu()
+    menu_action(menu, "Работа").trigger()
+    assert call.tag_ids() == ["work"] and w.tag_chips.itemAt(0).widget().text() == "Работа"
+    row = next(w.list.item(i) for i in range(w.list.count()) if w.list.item(i).data(ui.ROLE_ID) == call.id)
+    assert row.data(ui.ROLE_TAGS) == [("Работа", "accent")]
+    w._fill_filter_menu()
+    menu_action(w.filter_menu, "Работа").trigger()
+    assert shown_calls(w) == [call.id] and w.footer.text() == "1 из 2" and not w.filter_box.isHidden()
+    w.toggle_filter(ui.NO_TAGS)
+    assert set(shown_calls(w)) == {call.id, other.id}
+    w.toggle_filter("work")
+    assert shown_calls(w) == [other.id]
+    w.open_call_at(call.id)  # ссылка на скрытый фильтром созвон сбрасывает фильтр
+    assert not w.tag_filter and w.current_id() == call.id and w.filter_box.isHidden()
+    w.toggle_filter("personal")
+    assert shown_calls(w) == [] and w.list.item(0).text() == "Нет созвонов с таким тегом"
+    w._fill_filter_menu()
+    menu_action(w.filter_menu, "Показать все").trigger()
+    w.search.setText("работ")
+    w.reload_list()
+    assert shown_calls(w) == [call.id]  # поиск видит и названия тегов
+    w.list.setCurrentRow(1)
+    w.set_tag(call, "work", False)
+    assert call.tag_ids() == [] and shown_calls(w) == []
+
+
+def test_own_tags_are_created_edited_and_deleted(opened, call, monkeypatch):
+    w = opened
+    call.save(tags=["work"])
+
+    def create(dlg):
+        row = dlg.rows[-1]
+        row.name.setText("работа")
+        dlg.accept()
+        assert "уже есть" in dlg.hint.text() and not dlg.result()
+        row.name.setText(" R&D ")
+        monkeypatch.setattr(QColorDialog, "getColor", lambda *a: QColor("#101010"))
+        menu_action(row.menu, "Другой цвет").trigger()
+        dlg.add_row()  # пустая строка не мешает и не сохраняется
+        dlg.accept()
+        return dlg.result()
+    monkeypatch.setattr(TagsDialog, "exec", create)
+    w.edit_tags(call)
+    new = tags.load()[-1]
+    assert (new.name, new.color, len(tags.load())) == ("R&D", "#101010", 3) and call.tag_ids() == ["work", new.id]
+    w.toggle_filter(new.id)
+
+    def edit(dlg):
+        assert dlg.rows[0].findChildren(QLabel)[0].text() == "1 созвон"
+        dlg.rows[0].name.setText("")
+        dlg.accept()
+        assert "Впишите название" in dlg.hint.text()
+        dlg.rows[0].name.setText("Офис")
+        menu_action(dlg.rows[0].menu, "Красный").trigger()
+        dlg._remove(dlg.rows[-1])
+        dlg.accept()
+        return dlg.result()
+    monkeypatch.setattr(TagsDialog, "exec", edit)
+    w.edit_tags()
+    assert [(t.name, t.color) for t in tags.load()] == [("Офис", "spk7"), ("Личное", "spk1")]
+    assert call.tag_ids() == ["work"] and not w.tag_filter and w.tag_chips.itemAt(0).widget().text() == "Офис"
+    monkeypatch.setattr(TagsDialog, "exec", lambda dlg: 0)
+    w.edit_tags()
+    assert len(tags.load()) == 2
+    w.tag_chips.itemAt(0).widget().click()
+    w.tag_menu.close()
+    menu_action(w.tag_menu, "Офис").trigger()
+    assert call.tag_ids() == []
+
+
 def test_bookmarks(opened, call, answer, app):
     (call.path / "audio.ogg").write_bytes(b"x")
     opened.player.set_call(None)
@@ -577,6 +661,44 @@ def test_player_reports_broken_recording(opened, call, wait):
     opened.show_current()
     opened.player.play_at(3)
     wait(lambda: "Не удалось подготовить" in opened.player.status.text())
+
+
+def test_speaker_fragments_can_be_heard(opened, call, wait, monkeypatch):
+    subprocess.run([osdeps.ffmpeg(), "-v", "error", "-f", "lavfi", "-i", "sine=duration=14",
+                    str(call.path / "audio.ogg")], check=True)
+    call.write_paragraphs([{"start": 4.5, "end": 4.9, "text": "Первая реплика", "speaker": "S1"},
+                           {"start": 9.0, "end": 12.0, "text": "Вторая", "speaker": "S1"}])
+    opened.player.set_call(None)
+    opened.show_current()
+    bar = opened.player
+    heard = []
+
+    def listen(dlg):
+        first, second = dlg.play_buttons
+        second.click()
+        wait(lambda: bar.player.position() >= 9000)
+        assert dlg.active == 1 and second.toolTip() == "Остановить"
+        first.click()  # назад по записи: прежнее место дальше конца этого отрезка
+        wait(lambda: dlg.active == -1)
+        heard.append(bar.player.position())
+        second.click()
+        wait(bar.is_playing)
+        second.click()
+        assert dlg.active == -1 and not bar.is_playing()
+        bar._fail("Ошибка: нет звука")
+        assert dlg.play_status.text() == "Ошибка: нет звука" and not dlg.play_status.isHidden()
+        return 0
+    monkeypatch.setattr(SpeakerDialog, "exec", listen)
+    opened.rename_speaker_dialog(["S1"])
+    assert 4900 <= heard[0] < 6500  # остановилась в конце реплики, а не пошла дальше
+    assert bar.player.position() == 0 and bar._fragment is None and opened._active_para == -1
+
+
+def test_speaker_dialog_without_audio_shows_only_text(opened, monkeypatch):
+    monkeypatch.setattr(SpeakerDialog, "exec", lambda dlg: shown.append(dlg.play_buttons) or 0)
+    shown = []
+    opened.rename_speaker_dialog(["S1"])
+    assert shown == [[]]
 
 
 def test_transcript_follows_the_player(opened):

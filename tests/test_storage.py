@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from callsum import speakers, storage
+from callsum import speakers, storage, tags, theme
 
 
 def test_new_calls_get_separate_folders_and_come_back_newest_first():
@@ -94,3 +94,38 @@ def test_cleanup_deletes_only_old_unprotected_audio():
     assert storage.cleanup_audio(every, 0, set()) == []
     assert storage.cleanup_audio(every, 30, {calls["busy"].id}) == [calls["old"]]
     assert [n for n, c in calls.items() if not c.tracks()] == ["old"]
+
+
+def test_speaker_fragments_match_their_text(call):
+    words = [{"s": 10 + i, "e": 10.9 + i, "w": " слово"} for i in range(60)]
+    call.write_words([{"s": 0, "e": 1, "w": " До"}, *words])
+    call.write_paragraphs([{"start": 0, "end": 1, "text": "До", "speaker": "S1"},
+                           {"start": 5, "end": 6, "text": "Другой", "speaker": "S2"},
+                           {"start": 10, "end": 69.9, "text": " ".join(["слово"] * 60), "speaker": "S1"}])
+    long, short = call.fragments(["S1"])
+    assert short == {"start": 0, "end": 1, "text": "До"}
+    shown = long["text"].count("слово")
+    assert long["text"].endswith("…") and shown < 30 and long["end"] == pytest.approx(9.9 + shown)
+    (call.path / "words.json").unlink()  # старые записи: времени слов нет — играем реплику целиком
+    assert call.fragments(["S1"], count=1)[0]["end"] == 69.9
+
+
+def test_tags_survive_broken_files(call):
+    assert [t.name for t in tags.load()] == ["Работа", "Личное"]
+    tags.save([])
+    assert tags.load() == []  # все теги удалены — стандартные сами не возвращаются
+    tags.TAGS_FILE.write_text('{"tags": [{"id": "a", "name": "А", "color": "\\"/><x"}]}', encoding="utf-8")
+    assert tags.load() == [tags.Tag("a", "А", "muted")]
+    tags.TAGS_FILE.write_text("[]", encoding="utf-8")
+    assert tags.load() == tags.DEFAULTS
+    call.save(tags="мусор")
+    assert call.tag_ids() == []
+    assert tags.next_color(tags.DEFAULTS) == "spk3"
+    full = [tags.Tag(c, c, c) for c, _name in tags.COLORS]
+    assert tags.next_color(full) == "accent"
+
+
+def test_custom_tag_color_is_visible_in_both_themes(monkeypatch):
+    for dark, color in ((True, "#101010"), (False, "#fafafa")):
+        monkeypatch.setattr(theme, "is_dark", dark)
+        assert theme.tag_color(color) != color and theme.tag_color("#3070c0") == "#3070c0"

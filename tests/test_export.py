@@ -6,7 +6,7 @@ from xml.etree import ElementTree
 import icalendar
 import pytest
 
-from callsum import export, trackers
+from callsum import export, tags, trackers
 
 
 def test_safe_name():
@@ -50,6 +50,12 @@ def test_obsidian_note_is_updated_not_duplicated(call, tmp_path):
     assert len(list((tmp_path / "notes").iterdir())) == 1
     text = first.read_text(encoding="utf-8")
     assert '  - "[[Ира]]"' in text and r'calendar: "Релиз \"2.4\""' in text and "# Новое название" in text
+
+
+def test_obsidian_note_has_call_tags(call):
+    tags.save([tags.Tag("a", "Проект: Альфа", "spk1"), tags.Tag("b", "2027", "spk2")])
+    call.save(tags=["b", "a"])
+    assert "tags:\n  - созвон\n  - Проект-Альфа\n  - 2027-\n---" in export.obsidian_note(call)
 
 
 def test_obsidian_auto_export_only_when_enabled(call, tmp_path):
